@@ -6,6 +6,7 @@ import socket
 import ssl
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpcore
 import httpx
@@ -41,6 +42,30 @@ from tests.support.historical_schema import historical_database
 from tests.support.observation_capture import enable_observations, observation
 from tests.support.release_migration import insert, one, open_historical, rows
 from tests.support.source_reader import ITEM, META, NOW, PLAYER, SUBTITLE, Responses, read, response
+
+
+def test_cli_probe_outputs_evidence_without_nested_content(monkeypatch, capsys):
+    from source_reader import __main__ as cli
+
+    meta = copy.deepcopy(META)
+    meta["data"]["aid"] = 321
+    comments = {"code": 0, "data": {"replies": [
+        {"rpid": 456, "content": {"message": "raw fixture comment"},
+         "member": {"uname": "private fixture name"}}]}}
+    danmaku = b'<i><chatid>1234</chatid><d p="1,0">raw fixture danmaku</d></i>'
+    backend = Responses(response(meta), response(PLAYER), response(SUBTITLE), response(comments),
+                        response(danmaku))
+    pool = httpcore.AsyncConnectionPool(network_backend=backend, max_keepalive_connections=0)
+    monkeypatch.setattr(cli, "PublicHTTP", lambda: PublicHTTP(pool))
+    run(cli.main(SimpleNamespace(browser=False, source="bilibili", account_file=None,
+                                 bili_tools=False, discussion=True, probe=URL)))
+    output = capsys.readouterr().out
+    item = json.loads(output)["items"][0]
+    assert item["reading"]["subtitle_count"] == 2 and item["text_chars"] > 0
+    assert item["reading"]["comments_count"] == item["reading"]["danmaku_count"] == 1
+    assert all("sha256" in source for source in item["reading"]["sources"])
+    assert all(text not in output for text in (SUBTITLE["body"][0]["content"], "raw fixture",
+                                               "private fixture name"))
 
 
 @pytest.mark.parametrize("sample", range(10))
