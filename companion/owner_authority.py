@@ -286,6 +286,42 @@ def current(store, settings, clock, *, purpose=None, authority=None, read=None):
     return _checked_current(store, settings, clock, row, purpose=purpose, authority=authority)
 
 
+def keepsake_retention(store, settings, clock):
+    """Return the grant for new excerpts and the verified limit on existing ones."""
+    from companion import authority_custody
+    from companion.live_text import _ledger_custody
+
+    if not required(store, settings) and not store.one("SELECT 1 FROM keepsakes LIMIT 1"):
+        return None, None
+    _lock_current(store)
+    row = store.one(_current_query(), (CURRENT, GENERATION, MODE))
+    try:
+        policy = _checked_current(store, settings, clock, row).policy
+        active = True
+    except CoreError as error:
+        if error.code.startswith("ERASURE_") or error.code == "OWNER_AUTHORITY_CUSTODY_REQUIRED":
+            raise
+        if (error.code == "OWNER_AUTHORITY_EXPIRED"
+                or not store.one("SELECT 1 FROM keepsakes LIMIT 1")):
+            return None, None
+        if not row or not row["record_sha256"] or not row["runtime_generation"]:
+            raise CoreError("OWNER_AUTHORITY_CUSTODY_REQUIRED", 503) from error
+        if row["restore_generation"] != row["runtime_generation"]:
+            return None, None  # A controlled restore persistently fences the old grant.
+        authority_custody.check(store, row, historical=True)
+        _ledger_custody(store, settings, projection=row["custody_erasure"])
+        if row["state"] == "STOPPED" or row["policy_redacted"]:
+            return None, None
+        policy = OwnerGrantPolicy.model_validate_json(row["policy_json"])
+        if policy.expires_at is not None and datetime.fromisoformat(clock()) >= policy.expires_at:
+            return None, None
+        active = False  # A local runtime/config change cannot authorize new retention.
+    if "memory" not in policy.purposes or policy.memory_scope != "owner_private":
+        return None, None
+    kept = policy.keepsake
+    return (kept if active else None), kept
+
+
 def _checked_current(store, settings, clock, row, *, purpose=None, authority=None):
     """Apply original policy, custody and time checks to this boundary's native rows."""
     from companion.live_text import _ledger_custody
