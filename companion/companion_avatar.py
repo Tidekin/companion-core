@@ -119,35 +119,57 @@ def _write(store, asset_id, data):
     target = _path(store, asset_id, animated=content_type(data) == "image/webp")
     target.parent.mkdir(mode=0o700, exist_ok=True)
     partial = target.with_suffix(".tmp")
-    with open(partial, "xb") as stream:
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
-    os.replace(partial, target)
+    try:
+        with open(partial, "xb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(partial, target)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
-def create(store, now, *, data, mime, operation_id):
+def _replay(previous, data, mime, original_sha256):
+    from PIL import Image
+
+    if previous["original_sha256"] != original_sha256:
+        raise CoreError("IDEMPOTENCY_CONFLICT", 409)
+    # The bytes have already passed the full image validation for this operation.
+    with Image.open(io.BytesIO(data)) as image:
+        if image.format != FORMATS.get(mime):
+            raise CoreError("IDEMPOTENCY_CONFLICT", 409)
+    return dict(previous)
+
+
+def create(store, now, *, data, mime, operation_id, expected_asset=None):
     """Process and register one upload; the same operation returns the same asset."""
     if not store.in_write_transaction:
         raise RuntimeError("AVATAR_WRITE_TRANSACTION_REQUIRED")
     previous = store.one("SELECT * FROM companion_avatar_assets WHERE origin_operation_id=%s",
                          (operation_id,))
+    if expected_asset is not None and (not previous or previous["asset_id"] != expected_asset):
+        raise CoreError("IDEMPOTENCY_CONFLICT", 409)
+    original_sha256 = hashlib.sha256(data).hexdigest()
     if previous:
-        return dict(previous)
+        return _replay(previous, data, mime, original_sha256)
     try:
         encoded, width, height = process(data, mime)
     except ValueError as error:
         raise CoreError(str(error), 400) from error
     asset_id = "avt_" + uuid.uuid4().hex
-    _write(store, asset_id, encoded)
-    store.execute(
+    inserted = store.one(
         "INSERT INTO companion_avatar_assets (asset_id,sha256,original_sha256,source,state,"
         "width,height,byte_length,origin_operation_id,created_at) VALUES "
-        "(%s,%s,%s,'owner_upload','READY',%s,%s,%s,%s,%s)",
-        (asset_id, hashlib.sha256(encoded).hexdigest(), hashlib.sha256(data).hexdigest(),
+        "(%s,%s,%s,'owner_upload','READY',%s,%s,%s,%s,%s) "
+        "ON CONFLICT(origin_operation_id) DO NOTHING RETURNING *",
+        (asset_id, hashlib.sha256(encoded).hexdigest(), original_sha256,
          width, height, len(encoded), operation_id, now))
-    return dict(store.one("SELECT * FROM companion_avatar_assets WHERE asset_id=%s",
-                          (asset_id,)))
+    if inserted:
+        _write(store, asset_id, encoded)
+        return dict(inserted)
+    previous = store.one("SELECT * FROM companion_avatar_assets WHERE origin_operation_id=%s",
+                         (operation_id,))
+    return _replay(previous, data, mime, original_sha256)
 
 
 def ready(store, asset_id):

@@ -91,6 +91,11 @@ def test_revocation_is_scoped_and_old_generation_cannot_return(client, core, tmp
     assert revoked.status_code == 200, revoked.text
     assert revoked.json()["state"] == "REVOKED"
     assert client.get("/v1/console/chat/messages").status_code == 403
+    assert client.get("/v1/console/chat/moments").status_code == 403
+    assert client.get("/v1/console/chat/profile").status_code == 403
+    assert client.put("/v1/console/chat/profile/alias", headers=headers_a, json={
+        "expected_settings_revision": 0, "alias": "test",
+    }).status_code == 403
     assert client.post("/v1/console/chat/messages", json=old, headers=headers_a).status_code == 403
     assert (
         owner_input.verify(core.store, core.settings, old["capture"])[0].event_id
@@ -126,6 +131,9 @@ def test_revocation_is_scoped_and_old_generation_cannot_return(client, core, tmp
     assert (
         client.post("/v1/console/chat/messages", json=new, headers=fresh_headers).status_code == 202
     )
+    assert client.get("/v1/console/chat/profile").status_code == 200
+    use_cookie(client, cookie_a)
+    assert client.get("/v1/console/chat/profile").status_code == 403
 
 
 def test_registration_identity_is_durable_and_not_in_the_global_policy(client, core, tmp_path):

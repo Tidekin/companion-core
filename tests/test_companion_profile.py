@@ -1,11 +1,16 @@
 """Companion display profile: stable identity, guarded self-updates and owner restore."""
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from threading import Barrier
+
 import pytest
 
 from companion import companion_profile as profile
 from companion import history_import, profile_tools
 from companion.contracts import CoreError
 from companion.profile_config import ProfileConfig
+from companion.store import Store
 from tests.support.history_import_package import package
 
 
@@ -128,6 +133,32 @@ def test_alias_is_separate_from_the_companion_name(core):
                                     expected_settings_revision=result["settings_revision"],
                                     alias=None)
     assert cleared["viewer_alias"] is None and cleared["display_name"] == "伙伴"
+
+
+def test_concurrent_owner_edits_only_accept_one_initial_revision(core, monkeypatch):
+    together = Barrier(2)
+    ensure = profile._ensure
+
+    def lock_together(store, settings, now):
+        together.wait(timeout=10)
+        return ensure(store, settings, now)
+
+    monkeypatch.setattr(profile, "_ensure", lock_together)
+
+    def edit(alias):
+        with closing(Store(core.store.database, core.store.state_directory)) as store:
+            try:
+                with store.transaction():
+                    profile.set_alias(store, core.settings, core.clock(),
+                                      expected_settings_revision=0, alias=alias)
+            except CoreError as error:
+                return error.code
+        return "applied"
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(edit, ("First", "Second")))
+    assert sorted(results) == ["PROFILE_SETTINGS_REVISION_CONFLICT", "applied"]
+    assert profile.owner_settings(core.store)["settings_revision"] == 2
 
 
 def test_tools_need_the_switch_and_the_profile_purpose(core):

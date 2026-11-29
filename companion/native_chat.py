@@ -52,7 +52,7 @@ def device_view(context, public_key=None, *, registered=True):
         raise CoreError("NATIVE_DEVICE_SESSION_MISMATCH", 403)
     view = owner_authority.current(context.store, context.settings, context.clock, purpose="chat")
     if registered:
-        native_devices.current_identity(context.store, device_id, view)
+        native_devices.current_identity(context.store, device_id, view, session=context.session)
     return device_id, view
 
 

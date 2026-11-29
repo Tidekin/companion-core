@@ -192,6 +192,13 @@ def test_native_routes_upload_set_and_serve_the_avatar(client, core, tmp_path, m
                                headers=headers)
     assert response.status_code == 200, response.text
     asset = response.json()["asset"]["asset_id"]
+    repeated = client.post(base + "/avatars", json={**body, "expected_revision": 0},
+                           headers=headers)
+    assert repeated.status_code == 200 and repeated.json() == response.json()
+    different = client.post(base + "/avatars", json={
+        **body, "expected_revision": 0, "data_base64": base64.b64encode(image((16, 16))).decode(),
+    }, headers=headers)
+    assert different.status_code == 409 and different.json()["error"] == "IDEMPOTENCY_CONFLICT"
     assert response.json()["profile"]["avatar_asset_id"] == asset
     listed = client.get(base + "/avatars", headers=headers).json()["avatars"]
     assert [item["asset_id"] for item in listed] == [asset]

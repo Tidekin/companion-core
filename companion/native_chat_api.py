@@ -256,95 +256,98 @@ def register_routes(app, settings, prefix, auth, authenticate):
         return StreamingResponse(stream(), media_type="text/event-stream", headers={
             "Cache-Control": "no-store", "X-Accel-Buffering": "no"})
 
+    async def private(request, operation, *, readonly=False, control_write=False):
+        """Owner console sessions and currently enrolled native devices may use private data."""
+        def run(ctx, check):
+            with nullcontext() if readonly else ctx.store.transaction(control_write=control_write):
+                if not readonly:
+                    check()
+                if ctx.session.get("native_device_id") is not None:
+                    native_chat.device_view(ctx)
+                return operation(ctx)
+
+        return await execute(request, run, readonly=readonly)
+
     @app.get(prefix + "/moments", dependencies=auth)
     async def moments_feed(request: Request, before: str | None = None, limit: int = 30):
         if not 1 <= limit <= 60:
             raise CoreError("INVALID_PAGE", 400)
-        return await execute(request, lambda ctx, check: moments.page(
+        return await private(request, lambda ctx: moments.page(
             moments.feed, ctx.store, before, limit), readonly=True)
 
     @app.get(prefix + "/moments/latest", dependencies=auth)
     async def moments_latest(request: Request, after: str | None = None):
         # The chat page's preview card: her newest post since the device last looked.
-        return await execute(request, lambda ctx, check: {"item": moments.latest_unseen(
+        return await private(request, lambda ctx: {"item": moments.latest_unseen(
             ctx.store, after)}, readonly=True)
 
     @app.get(prefix + "/moments/{moment_id}/comments", dependencies=auth)
     async def moment_comments(moment_id: str, request: Request, before: int | None = None,
                               limit: int = 60):
-        return await execute(request, lambda ctx, check: moments.comments(
+        return await private(request, lambda ctx: moments.comments(
             ctx.store, moment_id, before=before, limit=limit), readonly=True)
 
     @app.get(prefix + "/moments/memories", dependencies=auth)
     async def moments_memories(request: Request):
-        return await execute(request, lambda ctx, check: {"items": moments.memories(
+        return await private(request, lambda ctx: {"items": moments.memories(
             ctx.store, ctx.settings, ctx.clock())}, readonly=True)
 
     @app.post(prefix + "/moments/{moment_id}/like", dependencies=auth)
     async def moment_like(moment_id: str, body: MomentLike, request: Request):
-        return await execute(request, write(lambda ctx: moments.set_liked(
-            ctx.store, moment_id, body.liked, ctx.clock())))
+        return await private(request, lambda ctx: moments.set_liked(
+            ctx.store, moment_id, body.liked, ctx.clock()))
 
     @app.post(prefix + "/moments/{moment_id}/visibility", dependencies=auth)
     async def moment_visibility(moment_id: str, body: MomentVisibility, request: Request):
-        return await execute(request, write(lambda ctx: moments.set_hidden(
-            ctx.store, moment_id, body.hidden, ctx.clock())))
+        return await private(request, lambda ctx: moments.set_hidden(
+            ctx.store, moment_id, body.hidden, ctx.clock()))
 
     @app.post(prefix + "/moments/{moment_id}/forget", dependencies=auth)
     async def moment_forget(moment_id: str, request: Request):
-        def run(ctx, check):
-            with ctx.store.transaction(control_write=True):
-                check()
-                if not moment_id.startswith("moment_"):
-                    # The owner's own post is an owner message: native erasure removes it,
-                    # its images and her reply, and replays from older backups.
-                    moments.require_target(ctx.store, moment_id)
-                    ctx.ledger.expire_events(ctx.store, [moment_id], ctx.clock())
-                    return {"moment_id": moment_id, "state": "ERASED"}
-                return moments.forget(ctx.store, ctx.ledger, moment_id, ctx.clock())
+        def run(ctx):
+            if not moment_id.startswith("moment_"):
+                # The owner's own post is an owner message: native erasure removes it,
+                # its images and her reply, and replays from older backups.
+                moments.require_target(ctx.store, moment_id)
+                ctx.ledger.expire_events(ctx.store, [moment_id], ctx.clock())
+                return {"moment_id": moment_id, "state": "ERASED"}
+            return moments.forget(ctx.store, ctx.ledger, moment_id, ctx.clock())
 
-        return await execute(request, run)
+        return await private(request, run, control_write=True)
 
     @app.get(prefix + "/profile", dependencies=auth)
     async def profile(request: Request):
-        return await execute(request, lambda ctx, check: companion_profile.view(
+        return await private(request, lambda ctx: companion_profile.view(
             ctx.store, ctx.settings), readonly=True)
 
     @app.get(prefix + "/profile/changes", dependencies=auth)
     async def profile_changes(request: Request, before: int | None = None, limit: int = 50):
-        return await execute(request, lambda ctx, check: {"changes": companion_profile.changes(
+        return await private(request, lambda ctx: {"changes": companion_profile.changes(
             ctx.store, before=before, limit=limit)}, readonly=True)
-
-    def write(operation):
-        def run(ctx, check):
-            with ctx.store.transaction():
-                check()
-                return operation(ctx)
-        return run
 
     @app.put(prefix + "/profile/settings", dependencies=auth)
     async def profile_settings(body: ProfileSettings, request: Request):
-        return await execute(request, write(lambda ctx: companion_profile.update_settings(
+        return await private(request, lambda ctx: companion_profile.update_settings(
             ctx.store, ctx.settings, ctx.clock(),
             expected_settings_revision=body.expected_settings_revision,
-            auto_name=body.auto_name, auto_avatar=body.auto_avatar)))
+            auto_name=body.auto_name, auto_avatar=body.auto_avatar))
 
     @app.put(prefix + "/profile/alias", dependencies=auth)
     async def profile_alias(body: ProfileAlias, request: Request):
-        return await execute(request, write(lambda ctx: companion_profile.set_alias(
+        return await private(request, lambda ctx: companion_profile.set_alias(
             ctx.store, ctx.settings, ctx.clock(),
-            expected_settings_revision=body.expected_settings_revision, alias=body.alias)))
+            expected_settings_revision=body.expected_settings_revision, alias=body.alias))
 
     @app.post(prefix + "/profile/restore", dependencies=auth)
     async def profile_restore(body: ProfileRestore, request: Request):
-        return await execute(request, write(lambda ctx: companion_profile.restore(
+        return await private(request, lambda ctx: companion_profile.restore(
             ctx.store, ctx.settings, ctx.clock(), change_id=body.change_id,
             expected_revision=body.expected_revision, pause_name=body.pause_name,
-            operation_id=body.operation_id)))
+            operation_id=body.operation_id))
 
     @app.get(prefix + "/profile/avatars", dependencies=auth)
     async def profile_avatars(request: Request):
-        return await execute(request, lambda ctx, check: {
+        return await private(request, lambda ctx: {
             "avatars": companion_avatar.available(ctx.store)}, readonly=True)
 
     @app.post(prefix + "/profile/avatars", dependencies=auth)
@@ -354,38 +357,23 @@ def register_routes(app, settings, prefix, auth, authenticate):
             count=1, limit=companion_avatar.MAX_UPLOAD_BYTES)
         mime, data = files[0] if files else (body.mime_type, _decoded(body.data_base64))
 
-        def upload(ctx):
-            if body.expected_revision is not None and companion_profile.current(
-                    ctx.store, ctx.settings)["revision"] != body.expected_revision:
-                # Refuse before any bytes reach disk; a rollback cannot remove a file.
-                raise CoreError("PROFILE_REVISION_CONFLICT", 409)
-            asset = companion_avatar.create(ctx.store, ctx.clock(), data=data,
-                                            mime=mime,
-                                            operation_id=body.operation_id)
-            result = {"asset": {key: asset[key] for key in (
-                "asset_id", "width", "height", "created_at")}}
-            if body.expected_revision is not None:
-                result["profile"] = companion_profile.set_avatar(
-                    ctx.store, ctx.settings, ctx.clock(), asset_id=asset["asset_id"],
-                    expected_revision=body.expected_revision,
-                    operation_id=body.operation_id)
-            return result
-
-        return await execute(request, write(upload))
+        return await private(request, lambda ctx: companion_profile.upload_avatar(
+            ctx.store, ctx.settings, ctx.clock(), data=data, mime=mime,
+            expected_revision=body.expected_revision, operation_id=body.operation_id))
 
     @app.put(prefix + "/profile/avatar", dependencies=auth)
     async def profile_avatar(body: AvatarChoice, request: Request):
-        return await execute(request, write(lambda ctx: companion_profile.set_avatar(
+        return await private(request, lambda ctx: companion_profile.set_avatar(
             ctx.store, ctx.settings, ctx.clock(), asset_id=body.asset_id,
-            expected_revision=body.expected_revision, operation_id=body.operation_id)))
+            expected_revision=body.expected_revision, operation_id=body.operation_id))
 
     @app.get(prefix + "/profile/assets/{asset_id}", dependencies=auth)
     async def profile_asset(asset_id: str, request: Request):
-        data = await execute(request, lambda ctx, check: companion_avatar.read_bytes(
+        data = await private(request, lambda ctx: companion_avatar.read_bytes(
             ctx.store, asset_id), readonly=True)
         # Asset ids never change content; the session check above still runs each time.
         return Response(data, media_type=companion_avatar.content_type(data), headers={
-            "Cache-Control": "private, max-age=86400, immutable",
+            "Cache-Control": "private, no-cache",
             "X-Content-Type-Options": "nosniff"})
 
     @app.get(prefix + "/messages/{event_id}/images/{slot}", dependencies=auth)
@@ -400,7 +388,7 @@ def register_routes(app, settings, prefix, auth, authenticate):
     async def moment_image(moment_id: str, slot: int, request: Request):
         from companion import moment_images
 
-        data, mime = await execute(request, lambda ctx, check: moment_images.read(
+        data, mime = await private(request, lambda ctx: moment_images.read(
             ctx.store, moment_id, slot), readonly=True)
         return Response(data, media_type=mime, headers={
             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
