@@ -737,8 +737,28 @@ class VoiceNodeWorker:
         if response.action != "CONTINUE":
             return await self._cancel_claim(client, state, lease, response.action)
         data = await self._input(client, lease)
-        if digest(await asyncio.to_thread(local_manifest, self.config)) != self.manifest_sha256:
-            raise VoiceProtocolError("VOICE_MANIFEST_CHANGED")
+        verification = asyncio.create_task(asyncio.to_thread(local_manifest, self.config))
+        try:
+            while not verification.done():
+                remaining = self._lease_until - time.monotonic()
+                if remaining <= 0:
+                    raise VoiceProtocolError("VOICE_LEASE_EXPIRED")
+                done, _ = await asyncio.wait({verification}, timeout=min(
+                    self.config.heartbeat_seconds, remaining / 2))
+                if done:
+                    break
+                remaining = self._lease_until - time.monotonic()
+                if remaining <= 0:
+                    raise VoiceProtocolError("VOICE_LEASE_EXPIRED")
+                response, lease = await self._control(client, state, lease, "CLAIMED",
+                    budget_seconds=min(remaining, self.config.request_timeout_seconds))
+                if response.action != "CONTINUE":
+                    return await self._cancel_claim(client, state, lease, response.action)
+            if digest(verification.result()) != self.manifest_sha256:
+                raise VoiceProtocolError("VOICE_MANIFEST_CHANGED")
+        finally:
+            # The thread only reads operator resources. Join it before the next claim.
+            await asyncio.gather(verification, return_exceptions=True)
         temporary = state.prepare_temp(lease)
         supervisor = self.supervisor_factory(self.config.workspace, temporary)
         if lease.operation == "sing":

@@ -69,6 +69,32 @@ def test_real_worker_and_separate_provider_process_complete_without_input_persis
     assert core.data not in (config.state_directory / "journal.sqlite").read_bytes()
 
 
+@pytest.mark.parametrize("cancel", [False, True])
+def test_verify_manifest_renews_claim_and_observes_stop_before_dispatch(node, monkeypatch, cancel):
+    config, key, counter = node
+    core = FakeCore(config, key)
+    rechecking, renewed = threading.Event(), threading.Event()
+
+    def manifest(options):
+        if core.claim_manifest is not None:
+            rechecking.set()
+            assert renewed.wait(3), "the node must renew during resource verification"
+        return local_manifest(options)
+
+    def transport(request):
+        reply = core(request)
+        if request.url.path.endswith("/control") and rechecking.is_set() and not renewed.is_set():
+            assert core.controls[-1].phase == "CLAIMED"
+            renewed.set()
+            if cancel:
+                return httpx.Response(200, json={"action": "CANCEL"})
+        return reply
+
+    monkeypatch.setattr("companion_voice_node.worker.local_manifest", manifest)
+    assert run_once(config, transport, counter) == ("DISCARDED" if cancel else "COMPLETED")
+    assert renewed.is_set() and len(child_receipts(counter)) == (0 if cancel else 1)
+
+
 @pytest.mark.parametrize("invalid", ["signature", "manifest"])
 def test_invalid_signed_scope_never_launches_provider(node, invalid):
     config, key, counter = node
