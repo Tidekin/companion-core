@@ -19,9 +19,10 @@ from pathlib import Path
 sys.path[:0] = [str(Path(__file__).resolve().parent), str(Path(__file__).resolve().parent / "runner")]
 from filelock import FileLock  # noqa: E402
 from scripts.memory_benchmark.budget import Budget  # noqa: E402
-from scripts.memory_benchmark.cli import closure, environment, execute, validate_run  # noqa: E402
+from scripts.memory_benchmark.cli import closure, environment, execute, save, validate_run  # noqa: E402
 
-from roundcfg import TOOLS, Round, ledger_total, save, sha  # noqa: E402
+from integrity import answer_freeze, check_answer_coverage  # noqa: E402
+from roundcfg import TOOLS, Round, ledger_total, sha  # noqa: E402
 
 R = Round()
 ROOT = R.root
@@ -63,10 +64,12 @@ def native(configs):
                 creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
             state("RUNNING_NATIVE_INFERENCE", arm=arm, worker=worker.pid, schedule="serial")
             codes[arm] = worker.wait()
+            if codes[arm] != 0:
+                raise RuntimeError(f"Native arm {arm} exited with code {codes[arm]}")
+    # This records worker exits. Closure can be retried after an interruption without
+    # rerunning native inference. Both entry paths check closure before any paid reference.
     save(ROOT / "native-run-completion.json", {"exit_codes": codes,
                                                "at": datetime.now(UTC).isoformat()})
-    for config in configs.values():
-        closure(config)
 
 
 def completed(name):
@@ -84,12 +87,23 @@ def rag(name="rag"):
     assert result.returncode == 0, f"{name} needs inspection; rerun with --resume when fixed"
 
 
+def reuse_answer_freeze():
+    path = ROOT / "all-answers-frozen.json"
+    if not path.exists():
+        return False
+    answer_freeze(R)
+    receipt = json.loads(path.read_text("utf-8"))
+    state("READY_FOR_BLIND_GRADING", answers_per_arm=R.total,
+          deepseek_charged_or_held_cny=receipt.get("charged_or_held_cny"))
+    return True
+
+
 def freeze_answers(configs):
+    if reuse_answer_freeze():
+        return
     for name in (*R.references, *R.controls):
         assert completed(name), name
-        answers = R.arm_answers(name)
-        assert len(answers) == len({a["id"] for a in answers}) == R.total
-        assert {a["id"] for a in answers} == {q["id"] for q in R.questions}
+    check_answer_coverage(R, R.graded_arms)
     held, latest = Budget.from_context(next(iter(configs.values()))).snapshot()
     assert held <= R.cfg["budget"]["deepseek_total_cny"]
     assert not any(v["state"] == "RESERVED" for v in latest.values())
@@ -121,16 +135,30 @@ def main():
                 assert (completed(name) and len(answers) == R.total
                         and {a["id"] for a in answers} == {q["id"] for q in R.questions}), \
                     "Archived reference incomplete; never generate replacement answers: " + name
-        configs = {a: validate_run(R.arm_dir(a)) for a in R.cfg["arms"]}
         try:
+            if resume:
+                marker = ROOT / "native-run-completion.json"
+                if not marker.exists():
+                    raise RuntimeError("Native inference never resumes; start a new round")
+                codes = json.loads(marker.read_text("utf-8")).get("exit_codes")
+                if (not isinstance(codes, dict) or codes.keys() != R.cfg["arms"].keys()
+                        or any(type(code) is not int or code != 0 for code in codes.values())):
+                    raise RuntimeError("Native workers did not complete successfully")
+                if reuse_answer_freeze():
+                    return
+            configs = {a: validate_run(R.arm_dir(a)) for a in R.cfg["arms"]}
             if not resume:
                 assert not R.deepseek_ledger.exists(), "Fresh round must start at zero spend"
+                if any((ROOT / name).exists() for name in (
+                    "run-started.json", "native-run-completion.json", "all-answers-frozen.json"
+                )):
+                    raise RuntimeError("This round already started; preserve its evidence")
                 save(ROOT / "run-started.json", {"pid": os.getpid(),
                                                  "at": datetime.now(UTC).isoformat()})
                 native(configs)
-            else:
-                assert (ROOT / "native-run-completion.json").exists(), (
-                    "Native inference never resumes; start a new round")
+            for config in configs.values():
+                closure(config)
+            check_answer_coverage(R, configs)
             for name in (*R.references, *R.controls):
                 if not completed(name):
                     rag(name)

@@ -162,13 +162,55 @@ def test_archived_native_reference_freezes_original_paths_without_inference(camp
                                         output_rate=1, safety_factor=1),
                            total_cny=1, inference_cny=1)
     monkeypatch.setattr(runner.Budget, "from_context", lambda _: budget)
+    previous = (root / "all-answers-frozen.json").read_bytes()
     runner.freeze_answers({"old": {}, "new": {}})
+    assert (root / "all-answers-frozen.json").read_bytes() == previous
     frozen = json.loads((root / "all-answers-frozen.json").read_text("utf8"))
     assert frozen["answers"] == 9
     assert "arms/historical/results/P1/answers.jsonl" in frozen["files_sha256"]
     assert not (root / "historical/answers.jsonl").exists()
     assert importlib.import_module("integrity").answer_freeze(rc.Round(root))
     assert not list(root.glob("*-usage.jsonl"))
+
+
+@pytest.mark.parametrize("exit_code,reason", [(1, "workers"), (0, "coverage")])
+def test_resume_validates_native_completion_before_new_spend(campaign, monkeypatch,
+                                                            exit_code, reason):
+    root, _, _, rc, _, _ = campaign
+    spec = importlib.util.spec_from_file_location("campaign_run", TOOLS / "run.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--resume"])
+    rc.save(root / "execution-freeze.json", {"files_sha256": {}})
+    rc.save(root / "native-run-completion.json", {"exit_codes": {"old": exit_code, "new": 0}})
+    for arm in ("old", "new"):
+        rc.save(root / "arms" / arm / "results/P1/manifest.json", {"status": "COMPLETED"})
+    (root / "all-answers-frozen.json").unlink()
+    (root / "arms/old/results/P1/answers.jsonl").unlink()
+    monkeypatch.setattr(runner, "validate_run", lambda path: dict(
+        run_dir=str(path), personas=["P1"], selected_ids=[q["id"] for q in runner.R.questions]))
+    monkeypatch.setattr(runner, "rag", lambda _: pytest.fail("Started a paid reference"))
+    with pytest.raises(RuntimeError, match=reason):
+        runner.main()
+    assert not (root / "all-answers-frozen.json").exists()
+    assert json.loads((root / "pipeline-status.json").read_text())["status"] == "NEEDS_ATTENTION"
+
+
+def test_resume_verifies_frozen_round_after_native_databases_are_retired(campaign, monkeypatch):
+    root, _, _, rc, _, _ = campaign
+    spec = importlib.util.spec_from_file_location("campaign_run", TOOLS / "run.py")
+    runner = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(runner)
+    monkeypatch.setattr(sys, "argv", ["run.py", "--resume"])
+    rc.save(root / "execution-freeze.json", {"files_sha256": {}})
+    rc.save(root / "native-run-completion.json", {"exit_codes": {"old": 0, "new": 0}})
+    monkeypatch.setattr(runner, "rag", lambda _: pytest.fail("Started a paid reference"))
+    frozen = root / "all-answers-frozen.json"
+    before = frozen.read_bytes()
+    runner.main()
+    assert frozen.read_bytes() == before
+    pipeline = json.loads((root / "pipeline-status.json").read_text())
+    assert pipeline["status"] == "READY_FOR_BLIND_GRADING"
 
 
 @pytest.mark.parametrize("campaign", [{"references": ["historical"]}], indirect=True)

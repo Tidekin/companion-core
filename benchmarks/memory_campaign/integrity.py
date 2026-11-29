@@ -7,6 +7,16 @@ from pathlib import Path
 from roundcfg import sha
 
 
+def check_answer_coverage(r, arms):
+    expected = {question["id"] for question in r.questions}
+    for arm in arms:
+        rows = r.arm_answers(arm)
+        if len(rows) != r.total or {row["id"] for row in rows} != expected:
+            raise ValueError(f"Incomplete or duplicate answer coverage: {arm}")
+        if any(row["status"] not in {"SUCCEEDED", "FAILED", "CANCELLED"} for row in rows):
+            raise ValueError(f"Nonterminal answers: {arm}")
+
+
 def answer_freeze(r):
     path = r.root / "all-answers-frozen.json"
     frozen = json.loads(path.read_text("utf-8"))
@@ -35,6 +45,7 @@ def answer_freeze(r):
     for name, field in (("questions.jsonl", "questions_sha256"),
                         ("review-only/criteria.jsonl", "criteria_sha256")):
         assert sha(r.suite / name) == corpus[field], "Corpus freeze changed: " + name
+    check_answer_coverage(r, r.graded_arms)
     return sha(path)
 
 
