@@ -89,10 +89,18 @@ def test_signed_multi_image_message_through_nginx(client, core, tmp_path):
 
 @pytest.mark.parametrize("multipart", [False, True])
 def test_a_native_image_reaches_the_model_and_its_preview_follows_the_message(
-    client, core, tmp_path, multipart,
+    client, core, tmp_path, multipart, monkeypatch,
 ):
+    from companion import native_images
     from tests.sdk_reader_fixture import answer, response, worker_for
 
+    save_preview = native_images.save_preview
+
+    def save_in_transaction(store, *args):
+        assert store.in_write_transaction
+        return save_preview(store, *args)
+
+    monkeypatch.setattr(native_images, "save_preview", save_in_transaction)
     authorize(core, tmp_path)
     key = Ed25519PrivateKey.generate()
     headers, authority = enroll(client, key)
@@ -142,9 +150,8 @@ def test_a_native_image_reaches_the_model_and_its_preview_follows_the_message(
     event_id = run(scenario())
     from companion.content import erase_content
 
+    (native_images.directory(core.store) / (event_id + ".0.jpg.tmp")).write_bytes(b"partial")
     erase_content(core.store, [event_id])
-    from companion import native_images
-
     assert not list(native_images.directory(core.store).glob(event_id + '.*'))
 
 
