@@ -14,7 +14,7 @@ from companion.core import Core
 from companion.exploration import ReadResult
 from companion.goals import GoalProposal
 from companion.life_protocol import LifeLoopConfig, LifeShadowApproval
-from companion.life_topics import _source, authority
+from companion.life_topics import _source, authority, waiting_drafts
 from companion.owner_authority_protocol import OwnerGrantPolicy
 from companion.store import encode
 from source_reader.bilibili import BilibiliReader
@@ -64,6 +64,7 @@ def test_choice_submits_native_goal_once(core, action, enabled, source):
     assert run(core.run_once(job_id=job))
     result = core.store.one('SELECT * FROM life_activity_results WHERE job_id=%s', (job,))
     assert result["state"] == "SHADOW", core.store.rows("SELECT * FROM jobs")
+    assert waiting_drafts(core.store, result["authority_sha256"]) == 0
     assert bool(result["goal_id"]) == enabled
     if enabled:
         goal = core.goals.get(result["goal_id"])

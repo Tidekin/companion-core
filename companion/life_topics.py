@@ -554,6 +554,7 @@ def waiting_drafts(store, authority_sha256, topic_id=None):
         "SELECT COUNT(*) AS n FROM life_activity_results r JOIN jobs j USING (job_id) "
         "WHERE r.authority_sha256 = %s AND ((r.state = 'PENDING' AND r.topic_id <> %s "
         "AND j.state IN ('QUEUED','RUNNING','RETRY_WAIT')) OR (r.state = 'SHADOW' "
+        "AND r.destination <> 'NONE' "
         "AND NOT EXISTS(SELECT 1 FROM outbox o WHERE o.origin_event_id = j.event_id "
         "AND o.action_type IN ('qq.private.proactive','native.private.proactive')) "
         "AND NOT EXISTS(SELECT 1 FROM social_autonomy_plans p "
@@ -1012,7 +1013,8 @@ class LifeTopics:
                     'SELECT r.job_id,r.destination,r.text FROM '
                     'life_activity_results r JOIN jobs j USING(job_id) JOIN '
                     'events e ON e.event_id=j.event_id WHERE '
-                    "r.state='SHADOW' AND j.state='SUCCEEDED' AND "
+                    "r.state='SHADOW' AND r.destination=ANY(%s::text[]) "
+                    "AND j.state='SUCCEEDED' AND "
                     'e.redacted=0 AND r.authority_sha256=%s AND '
                     'j.authority_json::jsonb=%s::jsonb AND NOT '
                     'EXISTS(SELECT 1 FROM outbox o WHERE '
@@ -1029,12 +1031,11 @@ class LifeTopics:
                     'BY r.created_at,r.job_id LIMIT %s'
                 )
             ),
-            (sha(view.authority.as_dict()), encode(view.authority.as_dict()), scope.max_items),
+            (list(allowed), sha(view.authority.as_dict()), encode(view.authority.as_dict()),
+             scope.max_items),
         )
         for row in rows:
-            action = allowed.get(row["destination"])
-            if action is None:
-                continue
+            action = allowed[row["destination"]]
             try:
                 self.consume(
                     row["job_id"],
