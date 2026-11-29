@@ -16,6 +16,44 @@ from tests.support.native_meme import NativeCase
 from tests.support.next_memes_discovery import resolver
 
 
+@pytest.mark.parametrize("case", ["success", "budget", "started", "read_error"])
+def test_fallback_only_retries_a_pre_request_connect_failure(case):
+    addresses = ["2606:4700:4700::1111", "1.1.1.1"]
+    attempted = []
+
+    async def resolve(*args):
+        return addresses
+
+    async def check():
+        pass
+
+    async def handle(request):
+        attempted.append(request.url.host)
+        assert request.headers["Host"] == request.extensions["sni_hostname"] == "example.org"
+        if len(attempted) == 1:
+            if case == "started":
+                await request.extensions["trace"]("http11.send_request_headers.started", {})
+            if case == "read_error":
+                raise httpx.ReadError("mock lost response")
+            raise httpx.ConnectError("mock unreachable address")
+        return httpx.Response(200, content=b"image")
+
+    usage = Usage()
+    fetcher = PublicFetcher(DiscoveryLimits(requests=1 if case == "budget" else 2), usage,
+                            check, resolver=resolve, transport=httpx.MockTransport(handle))
+    task = fetcher.get("https://example.org/a.png", 64)
+    if case == "success":
+        result = run(task)
+        assert result.data == b"image" and result.evidence.hops[0].address == addresses[1]
+        assert attempted == addresses
+    else:
+        error = {"budget": ValueError, "started": httpx.ConnectError, "read_error": httpx.ReadError}
+        with pytest.raises(error[case]):
+            run(task)
+        assert attempted == addresses[:1]
+    assert usage.requests == len(attempted)
+
+
 def test_fragmented_body_finishes_with_bounded_authorization_latency(monkeypatch):
     original_timeout = asyncio.timeout
     monkeypatch.setattr(fetch_module.asyncio, "timeout", lambda seconds: original_timeout(0.15))
