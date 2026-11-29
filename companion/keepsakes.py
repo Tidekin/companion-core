@@ -98,11 +98,16 @@ def active(store, event_ids, now):
     )}
 
 
-def protected_sql():
-    """Predicate for Runtime expiry selection; bound with (now,)."""
-    return ("NOT EXISTS(SELECT 1 FROM keepsakes k JOIN memories m USING (memory_id) "
-            "WHERE k.event_id = events.event_id AND (k.until IS NULL OR k.until > %s) "
-            "AND m.status IN ('CONFIRMED','HYPOTHESIS') AND m.confidence > 0)")
+def expiring(store, cutoff, now, protect_existing, policy):
+    limit = (after(now, -86400 * policy.retention_days)
+             if policy and policy.retention_days is not None else None)
+    return store.rows(
+        "SELECT e.event_id,k.event_id IS NOT NULL AS was_kept FROM events e "
+        "LEFT JOIN keepsakes k ON k.event_id=e.event_id LEFT JOIN memories m USING(memory_id) "
+        "WHERE e.redacted=0 AND ((k.event_id IS NULL AND e.ingested_at < %s) OR "
+        "(k.event_id IS NOT NULL AND (NOT %s OR k.until<=%s OR e.ingested_at<=%s "
+        "OR m.status NOT IN ('CONFIRMED','HYPOTHESIS') OR m.confidence<=0))) "
+        "ORDER BY e.record_sequence NULLS FIRST LIMIT 1000", (cutoff, protect_existing, now, limit))
 
 
 def _mention_days(store, memory_id):
@@ -162,11 +167,14 @@ def plan(store, settings, policy, event_ids, cutoff, now):
         cut = excerpt(text, row["content"], policy.max_excerpt_chars)
         if not cut:
             continue
+        until = (after(row["ingested_at"], policy.retention_days * 86400)
+                 if policy.retention_days is not None else None)
+        if until is not None and until <= now:
+            continue
         candidates[row["memory_id"]] = {
             "event_id": row["event_id"], "memory_id": row["memory_id"], "reason": reason,
             "excerpt_sha256": digest(cut), "limit": policy.max_excerpt_chars,
-            "until": (None if policy.retention_days is None
-                      else after(row["ingested_at"], policy.retention_days * 86400)),
+            "until": until,
             "rank": (row["importance"], days),
         }
     chosen = {}

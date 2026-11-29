@@ -13,13 +13,14 @@ from tests.support.owner_input import captured, inbound
 TEXT = "synthetic owner input"
 
 
-def kept_memory(core, tmp_path, *, keepsake=True, importance=0.95, max_excerpt_chars=120):
+def kept_memory(core, tmp_path, *, keepsake=True, importance=0.95, max_excerpt_chars=120,
+                retention_days=None):
     core.settings.memory_enabled = True
     core.settings.raw_event_retention_days = 3
     capture, _ = captured(core, tmp_path, purposes=["chat", "memory"],
                           memory_scope="owner_private", source_retention_days=3,
-                          **({"keepsake": KeepsakePolicy(max_excerpt_chars=max_excerpt_chars)
-                              .model_dump()} if keepsake else {}))
+                          **({"keepsake": KeepsakePolicy(max_excerpt_chars=max_excerpt_chars,
+                              retention_days=retention_days).model_dump()} if keepsake else {}))
     owner_input.approve(core.store, core.settings, core.clock, capture)
     core.ingest(inbound(core, capture), "keepsake-source")
     with core.store.transaction(control_write=True):
@@ -132,6 +133,63 @@ def test_custody_failure_preserves_existing_keepsake_and_expires_ordinary_input(
                          AuthorityStop(operation_id="stop-keepsake-authority", authority=authority))
     core.expire_raw_events()
     assert core.store.rows("SELECT memory_id FROM keepsakes") == []
+    assert core.store.one("SELECT redacted FROM events WHERE event_id=%s",
+                          (event_id,))["redacted"] == 1
+
+
+@pytest.mark.parametrize("end", ["stop", "restore", "policy_expiry", "revoke"])
+def test_local_pause_preserves_keepsake_until_a_durable_end(core, tmp_path, end):
+    from datetime import datetime, timedelta
+
+    from companion import owner_authority
+    from companion.contracts import CoreError
+    from companion.owner_authority_protocol import AuthorityStop
+    from tests.support.owner_authority import activate
+
+    _, event_id = kept_memory(core, tmp_path)
+    core.clock.advance(4 * 86400)
+    core.expire_raw_events()
+    view = owner_authority.current(core.store, core.settings, core.clock)
+    if end == "policy_expiry":
+        activate(core, view.policy.model_copy(update={
+            "expires_at": datetime.fromisoformat(core.clock()) + timedelta(days=1)}),
+            revision=view.authority.revision, operation="short-approval")
+    core.settings.owner_runtime.mode = "OFF"
+    assert core.expire_raw_events() == 0
+    with pytest.raises(CoreError, match="OWNER_AUTHORITY_DISABLED"):
+        allowed(core, event_id, "memory")
+    if end == "stop":
+        owner_authority.stop(core.store, core.settings, core.clock, AuthorityStop(
+            operation_id="pause-then-stop", authority=view.authority.as_dict()))
+    elif end == "restore":
+        with core.store.transaction(control_write=True):
+            owner_authority.restore(core.store)
+    elif end == "policy_expiry":
+        core.clock.advance(86400)
+    else:
+        core.settings.owner_runtime.mode = "ENABLED"
+        activate(core, view.policy.model_copy(update={"keepsake": None}),
+                 revision=view.authority.revision, operation="revoke-keepsakes")
+    assert core.expire_raw_events() == 1
+    assert core.store.one("SELECT redacted FROM events WHERE event_id=%s",
+                          (event_id,))["redacted"] == 1
+
+
+@pytest.mark.parametrize(("original", "revised"), [(None, 5), (5, None)])
+def test_existing_keepsake_expires_at_earlier_limit(core, tmp_path, original, revised):
+    from companion import owner_authority
+    from tests.support.owner_authority import activate
+
+    _, event_id = kept_memory(core, tmp_path, retention_days=original)
+    core.clock.advance(4 * 86400)
+    core.expire_raw_events()
+    view = owner_authority.current(core.store, core.settings, core.clock)
+    updated = view.policy.model_copy(update={"keepsake": KeepsakePolicy(retention_days=revised)})
+    activate(core, updated, revision=view.authority.revision, operation="change-keepsake-limit")
+    core.settings.raw_event_retention_days = 30
+    assert core.expire_raw_events() == 0
+    core.clock.advance(86400)
+    assert core.expire_raw_events() == 1
     assert core.store.one("SELECT redacted FROM events WHERE event_id=%s",
                           (event_id,))["redacted"] == 1
 
