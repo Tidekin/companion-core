@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from companion.contracts import CoreError
 from companion.postgres import Database
 from companion.privacy import ErasureLedger
 from companion.store import Store, after, utcnow
@@ -44,14 +45,20 @@ class Runtime:
         now = self.clock()
         cutoff = after(now, -86400 * self.settings.raw_event_retention_days)
         with self.store.transaction(control_write=True):
+            try:
+                policy = keepsakes.grant(self.store, self.settings, self.clock)
+                protect_existing = policy is not None
+            except CoreError as error:
+                if error.code.startswith("ERASURE_"):
+                    raise  # This same journal would have to accept the expiry record.
+                # Unavailable custody cannot grant a new keepsake or revoke a durable one.
+                policy, protect_existing = None, True
             rem_count = expire_rem(self.store, self.ledger, now)
-            policy = keepsakes.grant(self.store, self.settings, self.clock)
-            # Without a current grant, every former keepsake expires like any message.
-            protected = ("" if policy is None else " AND " + keepsakes.protected_sql())
+            protected = " AND " + keepsakes.protected_sql() if protect_existing else ""
             rows = self.store.rows(
                 'SELECT event_id FROM events WHERE redacted = 0 AND ingested_at < %s'
                 + protected + ' ORDER BY record_sequence NULLS FIRST LIMIT 1000',
-                (cutoff,) if policy is None else (cutoff, now),
+                (cutoff, now) if protect_existing else (cutoff,),
             )
             if rows:
                 ids = [e["event_id"] for e in rows]

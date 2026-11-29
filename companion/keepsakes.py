@@ -43,8 +43,11 @@ def grant(store, settings, clock):
         return None
     try:
         view = owner_authority.current(store, settings, clock, purpose="memory")
-    except CoreError:
-        return None
+    except CoreError as error:
+        if error.code in {"OWNER_AUTHORITY_DISABLED", "OWNER_AUTHORITY_REQUIRED",
+                          "OWNER_AUTHORITY_PURPOSE_REQUIRED", "OWNER_AUTHORITY_EXPIRED"}:
+            return None
+        raise
     if view.policy.memory_scope != "owner_private":
         return None
     return view.policy.keepsake
@@ -64,9 +67,23 @@ def excerpt(text, content, limit):
     best = sorted(scored, reverse=True)[:2]
     picked = sorted(best, key=lambda item: item[2])
     joined = "".join(item[3] for item in picked)
-    if len(joined) > limit:
-        joined = max(best)[3]
-    return joined[:limit].strip()
+    if len(joined) <= limit and words(joined) & wanted:
+        return joined
+    for _, _, _, sentence in best:
+        prefix = sentence[:limit].strip()
+        if words(prefix) & wanted:
+            return prefix  # Preserve the exact bytes of previously supported excerpts.
+        terms = sorted((word for word in words(sentence) & wanted if len(word) <= limit),
+                       key=lambda word: (-len(word), word))
+        if not terms:
+            continue
+        for match in re.finditer("|".join(map(re.escape, terms)), sentence[:4096], re.ASCII | re.I):
+            start = max(0, min(len(sentence) - limit,
+                               match.start() - (limit - len(match.group())) // 2))
+            cut = sentence[start:start + limit].strip()
+            if match.group().casefold() in words(cut):
+                return cut
+    return ""
 
 
 def active(store, event_ids, now):
@@ -185,7 +202,7 @@ def apply(store, entries, now):
         cut = (body["text"] if isinstance(marker, dict)
                and marker.get("excerpt_sha256") == entry["excerpt_sha256"]
                else excerpt(body["text"], memory["content"], entry["limit"]))
-        if not cut or digest(cut) != entry["excerpt_sha256"]:
+        if not words(cut) & words(memory["content"]) or digest(cut) != entry["excerpt_sha256"]:
             failed.add(entry["event_id"])
             continue
         receipt = store.one(
@@ -212,6 +229,23 @@ def apply(store, entries, now):
                         reason=entry["reason"])
         kept.add(entry["event_id"])
     return kept, failed - kept, displaced
+
+
+def unsupported_kept(store, entries):
+    """Locate still-present excerpts from old COMPLETE records that lost all matching words."""
+    recorded = {(e["event_id"], e["memory_id"], e["excerpt_sha256"]) for e in entries}
+    rows = store.rows(
+        "SELECT k.event_id,k.memory_id,k.excerpt_sha256,e.body_json,m.content "
+        "FROM keepsakes k JOIN events e USING(event_id) JOIN memories m USING(memory_id) "
+        "WHERE k.event_id=ANY(%s::text[]) AND e.redacted=0",
+        ([e["event_id"] for e in entries],))
+    failed = set()
+    for row in rows:
+        if (row["event_id"], row["memory_id"], row["excerpt_sha256"]) in recorded:
+            cut = json.loads(row["body_json"]).get("text")
+            if not isinstance(cut, str) or not words(cut) & words(row["content"]):
+                failed.add(row["event_id"])
+    return failed
 
 
 def release(store, event_ids):
@@ -261,7 +295,10 @@ def states(store, memory_ids, now):
 
 def capacity(store, settings, clock):
     """{"held", "max_items"} under a current grant, else None."""
-    policy = grant(store, settings, clock)
+    try:
+        policy = grant(store, settings, clock)
+    except CoreError:
+        return None
     if policy is None:
         return None
     return {"held": store.one("SELECT COUNT(*) AS n FROM keepsakes")["n"],

@@ -23,6 +23,15 @@ def test_unrelated_text_keeps_nothing():
     assert keepsakes.excerpt("", "主人的生日是三月五号", 120) == ""
 
 
+def test_long_sentence_keeps_matching_words_even_after_the_prefix():
+    text = ("今天在公园慢慢走过一整条旧路听着附近树上的鸟叫"
+            "看着河边的芦苇，晚上才想起来生日是三月五日。")
+    cut = keepsakes.excerpt(text, "主人的生日是三月五日", 16)
+    assert 0 < len(cut) <= 16 and cut in text and "三月五日" in cut
+    long_word = "uninterruptedenglishword"
+    assert keepsakes.excerpt("at the gate she said " + long_word, long_word, 16) == ""
+
+
 def test_trimmed_body_names_the_original_input_only_when_its_excerpt_matches():
     body = {"text": "我的生日是三月五号", "keepsake": {
         "excerpt_sha256": keepsakes.digest("我的生日是三月五号"), "input_sha256": "a" * 64}}
