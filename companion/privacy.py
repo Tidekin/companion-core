@@ -796,6 +796,10 @@ class ErasureLedger:
         from companion.history_import import erasure_roots
 
         # One imported file is an indivisible source, including its attestations.
+        if record.get("keepsakes"):
+            from companion.keepsakes import unsupported_kept
+
+            recorded.update(unsupported_kept(store, record["keepsakes"]))
         roots = erasure_roots(store, set(record["event_ids"]) | recorded)
         if record.get("target_type") == "raw_retention":
             event_ids, memory_ids = self.retention_events(store, roots), set(record["memory_ids"])

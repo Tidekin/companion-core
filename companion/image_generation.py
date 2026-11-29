@@ -13,7 +13,7 @@ import json
 import os
 import re
 from contextlib import nullcontext
-from datetime import UTC, datetime, timedelta
+from datetime import datetime, timedelta
 from itertools import islice
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -230,28 +230,28 @@ def _binding(core, job, call_id, arguments):
     return row
 
 
-def _day_and_month(settings, now):
+def daily_reservations(store, settings, now):
+    """Count the day's native image reservations, excluding proven pre-dispatch releases."""
+    from companion.diary import day_bounds
+    from companion.moment_images import SCENARIO as moment
+
     local = datetime.fromisoformat(now).astimezone(ZoneInfo(settings.timezone))
-    day = local.replace(hour=0, minute=0, second=0, microsecond=0)
-    month = day.replace(day=1)
-    return (
-        day.astimezone(UTC).isoformat(timespec="microseconds"),
-        month.astimezone(UTC).isoformat(timespec="microseconds"),
-    )
+    start, end = day_bounds(local.date(), settings.timezone)
+    return store.one(
+        "SELECT COUNT(*) AS total,COUNT(*) FILTER (WHERE u.scenario=%s) AS moments "
+        "FROM model_usage u WHERE u.scenario IN (%s,%s) AND "
+        "u.occurred_at::timestamptz >= %s::timestamptz AND u.occurred_at::timestamptz "
+        "< %s::timestamptz AND NOT EXISTS (SELECT 1 FROM cloud_cost_snapshots c "
+        "WHERE c.reference_type='model' AND c.reference_id=u.request_id AND c.legacy=0 "
+        "AND c.dispatched_at IS NULL AND c.state='SETTLED' AND u.state='SETTLED' "
+        "AND u.billed_micro_usd=0 AND u.is_estimate=0)", (moment, SCENARIO, moment, start, end))
 
 
 def _limit(store, settings, cfg, job, now):
     """Return a refusal code for an ordinary limit; the caller holds the transaction."""
     if store.one("SELECT 1 FROM generated_images WHERE job_id = %s", (job["job_id"],)):
         return "IMAGE_GENERATION_ONCE_PER_REPLY"
-    day, _ = _day_and_month(settings, now)
-    from companion.moment_images import _today as moment_pictures
-
-    if (
-        store.one("SELECT COUNT(*) AS n FROM generated_images WHERE created_at >= %s", (day,))["n"]
-        + moment_pictures(store, settings, now)
-        >= cfg.max_daily_images
-    ):
+    if daily_reservations(store, settings, now)["total"] >= cfg.max_daily_images:
         return "IMAGE_GENERATION_DAILY_LIMIT"
     since = (datetime.fromisoformat(now) - timedelta(seconds=cfg.cooldown_seconds)).isoformat()
     if cfg.cooldown_seconds and store.one(
@@ -303,6 +303,7 @@ async def generate(core, job, call_id, arguments, check):
         with store.transaction():
             check("expression")
             _binding(core, job, call_id, arguments)
+            now = core.clock()
             if refusal := _limit(store, settings, cfg, job, now):
                 return _refused(refusal)
             cloud_budget.reserve(

@@ -143,6 +143,55 @@ def test_backfill_waits_behind_held_frames_and_reports_coverage(core, tmp_path):
     run(scenario())
 
 
+@pytest.mark.parametrize("failure", ["disconnect", 503, 403])
+def test_backfill_admission_outage_preserves_history_until_recovery(
+    core, tmp_path, monkeypatch, failure,
+):
+    async def scenario():
+        async with environment(core, tmp_path) as (entry, _):
+            core.clock.advance(5)
+            when = int(core.clock.now.timestamp())
+            monkeypatch.setattr(onebot, "HISTORY", [
+                raw_event(31, text="先到", time=when - 1),
+                raw_event(32, text="后到", time=when),
+            ])
+            check = entry.runtime.check
+
+            async def fail_admission(client, **kwargs):
+                # History transport remains healthy; the per-frame admission call fails.
+                if kwargs.get("purpose") == "chat":
+                    if failure == "disconnect":
+                        raise httpx.ConnectError("offline")
+                    response = httpx.Response(
+                        failure, request=httpx.Request("POST", client.base_url))
+                    response.raise_for_status()
+                return await check(client, **kwargs)
+
+            monkeypatch.setattr(entry.runtime, "check", fail_admission)
+            protocol, wake = OneBotClient(entry.config, entry.protocol), asyncio.Event()
+            if failure == 403:
+                with pytest.raises(httpx.HTTPStatusError):
+                    await backfill(entry.runtime, entry.client, protocol, wake)
+                assert not held_inputs.waiting(entry.runtime) and not wake.is_set()
+                return
+            report = await backfill(entry.runtime, entry.client, protocol, wake)
+            assert (report["held"], report["added"], wake.is_set()) == (2, 0, True)
+            assert entry.spool.pending_count == 0
+            monkeypatch.setattr(entry.runtime, "check", check)
+            await promote_all(entry)
+            captures = [json.loads(row[0]) for row in entry.db.execute(
+                "SELECT capture_json FROM window_inputs ORDER BY rowid")]
+            assert [item["kind"] for item in captures] == ["onebot_history_backfill"] * 2
+            assert [int(datetime.fromisoformat(item["occurred_at"]).timestamp())
+                    for item in captures] == [when - 1, when]
+            assert results(entry) == [("PROMOTED", None)] * 2
+            assert await entry.runtime.flush_one(entry.client)
+            assert await entry.runtime.flush_one(entry.client)
+            entry.runtime.verify()
+
+    run(scenario())
+
+
 def test_a_changed_held_frame_fails_custody(core, tmp_path):
     async def scenario():
         async with environment(core, tmp_path) as (entry, _):

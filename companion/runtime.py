@@ -2,6 +2,7 @@
 
 from pathlib import Path
 
+from companion.contracts import CoreError
 from companion.postgres import Database
 from companion.privacy import ErasureLedger
 from companion.store import Store, after, utcnow
@@ -38,24 +39,27 @@ class Runtime:
 
     def expire_raw_events(self, *, include_rem=False):
         """Return expired raw events, optionally counting expired REM records as well."""
-        from companion import keepsakes
+        from companion import keepsakes, owner_authority
         from companion.rem import expire as expire_rem
 
         now = self.clock()
         cutoff = after(now, -86400 * self.settings.raw_event_retention_days)
         with self.store.transaction(control_write=True):
+            try:
+                policy, existing = owner_authority.keepsake_retention(
+                    self.store, self.settings, self.clock)
+                protect_existing = existing is not None
+            except CoreError as error:
+                if error.code.startswith("ERASURE_"):
+                    raise  # This same journal would have to accept the expiry record.
+                # Unavailable custody cannot grant a new keepsake or revoke a durable one.
+                policy, existing, protect_existing = None, None, True
             rem_count = expire_rem(self.store, self.ledger, now)
-            policy = keepsakes.grant(self.store, self.settings, self.clock)
-            # Without a current grant, every former keepsake expires like any message.
-            protected = ("" if policy is None else " AND " + keepsakes.protected_sql())
-            rows = self.store.rows(
-                'SELECT event_id FROM events WHERE redacted = 0 AND ingested_at < %s'
-                + protected + ' ORDER BY record_sequence NULLS FIRST LIMIT 1000',
-                (cutoff,) if policy is None else (cutoff, now),
-            )
+            rows = keepsakes.expiring(self.store, cutoff, now, protect_existing, existing)
             if rows:
                 ids = [e["event_id"] for e in rows]
-                kept = keepsakes.plan(self.store, self.settings, policy, ids, cutoff, now)
+                raw = [e["event_id"] for e in rows if not e["was_kept"]]
+                kept = keepsakes.plan(self.store, self.settings, policy, raw, cutoff, now)
                 chosen = {entry["event_id"] for entry in kept}
                 self.ledger.expire_events(self.store, [key for key in ids if key not in chosen],
                                           now, retention_cutoff=cutoff, keepsakes=kept)

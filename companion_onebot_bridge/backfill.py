@@ -137,22 +137,28 @@ async def backfill(runtime, core, onebot, wake):
                               (event_id,)).fetchone():
             skip("ALREADY_CAPTURED")
             continue
-        if held_inputs.waiting(runtime):
-            if held_inputs.hold(runtime, frame, received_at, PEER, backfill=True):
-                report["held"] += 1
-                wake.set()
+        if not held_inputs.waiting(runtime):
+            try:
+                prepared = await prepare_owner_input(
+                    runtime, core, onebot, frame, received_at, PEER)
+            except httpx.HTTPError as error:
+                if not held_inputs.transient(error):
+                    raise
             else:
-                skip("ALREADY_HELD")
-            continue
-        prepared = await prepare_owner_input(runtime, core, onebot, frame, received_at, PEER)
-        if prepared is None:
-            skip("RECALLED_OR_NOT_INPUT")
-            continue
-        if runtime.persist_capture(prepared["event"], frame, received_at=received_at, peer=PEER,
-                                   media=prepared["media"], backfill=True):
-            report["added"] += 1
+                if prepared is None:
+                    skip("RECALLED_OR_NOT_INPUT")
+                elif runtime.persist_capture(prepared["event"], frame, received_at=received_at,
+                                             peer=PEER, media=prepared["media"], backfill=True):
+                    report["added"] += 1
+                    wake.set()
+                else:
+                    skip("DUPLICATE")
+                continue
+        # Keep this history frame and its origin behind any earlier unadmitted frames.
+        if held_inputs.hold(runtime, frame, received_at, PEER, backfill=True):
+            report["held"] += 1
             wake.set()
         else:
-            skip("DUPLICATE")
+            skip("ALREADY_HELD")
     emit("owner_backfill", **report)
     return report
