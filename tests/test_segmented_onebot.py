@@ -22,7 +22,6 @@ from tests.postgres_fixture import logical_state
 from tests.support.live_text_window import live_fixture
 from tests.support.onebot import provider
 from tests.support.onebot_events import config, normalized, raw_event
-from tests.support.trial_limits import native_quota
 
 PARTS = ["第一条是可以独立阅读的完整句子。", "第二条继续这次回复并保留真实内容。"]
 SEGMENT_POLICY = {"max_segments": 3, "min_chars": 12, "interval_ms": 1500}
@@ -257,11 +256,12 @@ async def native_fragments(core, tmp_path, *, parts=None, quota=None, period="ac
             "content": "\n".join(parts)}, "finish_reason": "stop"}],
             "usage": {"prompt_tokens": 100, "completion_tokens": 20}})
 
-    paid = (native_quota(core, tmp_path, **{period: {"send_attempts": quota}})
-            if quota is not None else {})
+    cumulative_limits = {period: {"send_attempts": quota}} if quota is not None else None
     policy = SegmentedReplyConfig(**SEGMENT_POLICY, mode="semantic") if segmented else None
     async with host(core, tmp_path, source, ticking=False, policy=policy,
-                    model_reply=model, protocol_reply=native, paid_options=paid) as (
+                    model_reply=model, protocol_reply=native, cumulative_limits=cumulative_limits,
+                    paid_options={"daily_calls": 100, "window_calls": 100} if quota is not None
+                    else None) as (
         active, _, _, calls,
     ):
         await active.capture()

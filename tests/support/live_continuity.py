@@ -9,7 +9,8 @@ from tests.native_continuous_support import frame, host
 @asynccontextmanager
 async def native_continuity(core, tmp_path, *, turns=4, byte_limit=16000, texts=None,
                             soft_limit=3200, core_options=None, paid_options=None,
-                            grant_options=None, respond=None, purposes=None):
+                            cumulative_limits=None, grant_options=None, respond=None,
+                            purposes=None):
     texts = texts or ["选了茉莉绿茶", "现在说的这个呢？", "刚才聊到哪了？", "还是那个吗？", "继续"]
     number, captures = 0, 0
     calls = []
@@ -39,6 +40,7 @@ async def native_continuity(core, tmp_path, *, turns=4, byte_limit=16000, texts=
         purposes=selected, core_options={"max_recent_messages": turns * 2,
             "context_soft_tokens": soft_limit, **(core_options or {})},
         paid_options={"daily_calls": 100, "window_calls": 100, **(paid_options or {})},
+        cumulative_limits=cumulative_limits,
         grant_options={"history": history, **(grant_options or {})},
     ) as (active, _, sends, _):
         async def capture_input():

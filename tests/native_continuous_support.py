@@ -22,6 +22,7 @@ from websockets.asyncio.server import serve
 
 from companion import owner_authority, paid_budget
 from companion.api import create_app
+from companion.config import PaidModelApproval
 from companion.core import Core
 from companion.model import ModelClient
 from companion.owner_authority_protocol import OwnerGrantPolicy, OwnerRuntimeConfig
@@ -36,6 +37,7 @@ from companion_onebot_bridge.owner_runtime import OwnerRuntime
 from companion_onebot_bridge.owner_send import OwnerOneBot, OwnerSendGuard
 from companion_onebot_bridge.spool import Spool
 from tests.support.core_http import real_core_http
+from tests.support.cumulative_budget import policy as cumulative_policy
 from tests.support.native_http import owned_http_protocol
 from tests.support.onebot import provider
 from tests.support.onebot_events import config, raw_event
@@ -190,12 +192,18 @@ class Host:
 @asynccontextmanager
 async def host(core, tmp_path, source, *, policy=None, protocol_reply=None, model_reply=None,
                reject_auth=False, ticking=True, expires=False, core_options=None,
-               paid_options=None, purposes=("chat",), grant_options=None, bridge_options=None,
+               paid_options=None, cumulative_limits=None, purposes=("chat",), grant_options=None,
+               bridge_options=None,
                independent_api=False):
     core.clock.now = datetime.now(UTC).replace(microsecond=0)
     for name, value in (core_options or {}).items():
         setattr(core.settings, name, value)
-    approved_live(core, tmp_path, **{"max_output_tokens": 4096, **(paid_options or {})})
+    paid = approved_live(core, tmp_path, **{"max_output_tokens": 4096, **(paid_options or {})})
+    if cumulative_limits is not None:
+        # Derive the account scope from this exact approval before the grant binds its hash.
+        scope = cumulative_policy(core, **cumulative_limits)
+        core.settings.paid_model = PaidModelApproval.model_validate(
+            {**paid.model_dump(), "cumulative": scope})
     core.settings.owner_runtime = OwnerRuntimeConfig(mode="ENABLED")
     if policy is not None:
         core.settings.segmented_reply = policy

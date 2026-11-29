@@ -13,18 +13,22 @@ import httpx
 import pytest
 from pydantic import SecretStr
 
-from companion.store import after
-from tests.support.gateway import body, gateway_harness, rotate  # noqa: F401
+from tests.support.gateway import body
+from tests.support.gateway import gateway_harness as gateway_harness
 
 ROOT = Path(__file__).resolve().parents[1]
 PROCESS = ROOT / "tests/support/gateway_process.py"
 
 
+@pytest.fixture(autouse=True)
+def use_gateway_process_clock(core):
+    # Issue both the paid approval and the client grant on the subprocesses' clock.
+    core.clock.now = datetime.now(UTC)
+
+
 @pytest.mark.parametrize("pause_record", [None, "reserve", "settle"])
 def test_real_http_ingress_independent_worker_and_original_receipt(harness, tmp_path, pause_record):
     core = harness.core
-    core.clock.now = datetime.now(UTC)
-    rotate(harness, expires_at=after(core.clock(), 7200))
     harness.config_path.write_text(harness.config_path.read_text("utf-8").replace(
         "wait_seconds = 0", "wait_seconds = 15"), encoding="utf-8")
     settings_file = tmp_path / "settings.json"
@@ -122,8 +126,6 @@ def test_hard_worker_exit_leaves_native_reservation_unknown_without_replay(harne
     from companion import gateway
 
     core = harness.core
-    core.clock.now = datetime.now(UTC)
-    rotate(harness, expires_at=after(core.clock(), 7200))
     request_id = harness.submit()
     settings_file = tmp_path / "settings.json"
     settings_file.write_text(json.dumps(core.settings.model_dump(), default=lambda value:
