@@ -90,11 +90,11 @@ def test_replay_trims_the_same_excerpt_and_expires_on_mismatch(core, tmp_path):
     entry = {"event_id": event_id, "memory_id": memory_id, "reason": "SALIENCE",
              "excerpt_sha256": keepsakes.digest(TEXT), "limit": 120, "until": None}
     with core.store.transaction(control_write=True):
-        assert keepsakes.apply(core.store, [entry], core.clock()) == ({event_id}, set())
+        assert keepsakes.apply(core.store, [entry], core.clock()) == ({event_id}, set(), set())
         # Re-applying to the already trimmed body is a no-op with the same result.
-        assert keepsakes.apply(core.store, [entry], core.clock()) == ({event_id}, set())
+        assert keepsakes.apply(core.store, [entry], core.clock()) == ({event_id}, set(), set())
         wrong = {**entry, "excerpt_sha256": "0" * 64}
-        assert keepsakes.apply(core.store, [wrong], core.clock()) == (set(), {event_id})
+        assert keepsakes.apply(core.store, [wrong], core.clock()) == (set(), {event_id}, set())
 
 
 def test_capacity_reports_held_keepsakes_under_a_grant_only(core, tmp_path):
@@ -104,3 +104,39 @@ def test_capacity_reports_held_keepsakes_under_a_grant_only(core, tmp_path):
     core.expire_raw_events()
     assert keepsakes.capacity(core.store, core.settings, core.clock) == {
         "held": 1, "max_items": 10000}
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_one_message_can_keep_only_one_memory_and_review_the_other(core, tmp_path, legacy):
+    from companion.store import after
+
+    winner, event_id = kept_memory(core, tmp_path)
+    with core.store.transaction(control_write=True):
+        other = core.memory.add(Candidate(
+            subject="user", kind="fact", fact_key="owner_input", content="主人提到了 owner",
+            evidence_event_id=event_id, evidence_quote="owner"), core.clock(), confirmed=True)
+        core.store.execute("UPDATE memories SET importance=0.91 WHERE memory_id=%s", (other,))
+    core.clock.advance(4 * 86400)
+    if legacy:
+        now = core.clock()
+        entry = {"event_id": event_id, "reason": "SALIENCE",
+                 "excerpt_sha256": keepsakes.digest(TEXT), "limit": 120, "until": None}
+        with core.store.transaction(control_write=True):
+            core.ledger.expire_events(core.store, [], now, retention_cutoff=after(now, -3*86400),
+                                      keepsakes=[{**entry, "memory_id": winner},
+                                                 {**entry, "memory_id": other}])
+    else:
+        core.expire_raw_events()
+        assert [item["memory_id"] for item in core.ledger.read()[-1]["keepsakes"]] == [winner]
+    assert core.store.rows("SELECT memory_id FROM keepsakes") == [{"memory_id": winner}]
+    assert core.store.rows("SELECT memory_id FROM memory_evidence") == [{"memory_id": winner}]
+    assert core.store.one("SELECT confidence,needs_review FROM memories WHERE memory_id=%s",
+                          (other,)) == {"confidence": 0, "needs_review": 1}
+    assert allowed(core, event_id, "memory")
+    if legacy:
+        # Old COMPLETE projections left the displaced memory confirmed without evidence.
+        core.store.execute("UPDATE memories SET confidence=1,status='CONFIRMED',needs_review=0 "
+                           "WHERE memory_id=%s", (other,))
+        core.ledger.replay(core.store)
+        assert core.store.one("SELECT confidence FROM memories WHERE memory_id=%s",
+                              (other,))["confidence"] == 0

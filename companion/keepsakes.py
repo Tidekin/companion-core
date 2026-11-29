@@ -152,17 +152,24 @@ def plan(store, settings, policy, event_ids, cutoff, now):
                       else after(row["ingested_at"], policy.retention_days * 86400)),
             "rank": (row["importance"], days),
         }
-    chosen = sorted(candidates.values(), key=lambda item: (item["rank"], item["memory_id"]),
-                    reverse=True)[:room]
-    for item in chosen:
+    chosen = {}
+    for item in sorted(candidates.values(), key=lambda item: (item["rank"], item["memory_id"]),
+                       reverse=True):
+        if item["event_id"] in chosen:
+            continue
         item.pop("rank")
-    return sorted(chosen, key=lambda item: item["event_id"])
+        chosen[item["event_id"]] = item
+        if len(chosen) == room:
+            break
+    return [chosen[key] for key in sorted(chosen)]
 
 
 def apply(store, entries, now):
-    """Trim each kept message; return (kept event ids, event ids that must expire instead)."""
-    kept, failed = set(), set()
+    """Apply one excerpt per event, including replay of older multi-entry journals."""
+    kept, failed, displaced = set(), set(), set()
     for entry in entries:
+        if entry["event_id"] in kept:
+            continue
         event = store.one(
             "SELECT event_id, body_json, redacted FROM events WHERE event_id = %s",
             (entry["event_id"],))
@@ -192,9 +199,9 @@ def apply(store, entries, now):
                 "input_sha256": original}}), entry["event_id"]),
         )
         # The excerpt supports only the memory it was kept for.
-        store.execute(
-            "DELETE FROM memory_evidence WHERE event_id = %s AND memory_id <> %s",
-            (entry["event_id"], entry["memory_id"]))
+        displaced.update(row["memory_id"] for row in store.rows(
+            "DELETE FROM memory_evidence WHERE event_id = %s AND memory_id <> %s "
+            "RETURNING memory_id", (entry["event_id"], entry["memory_id"])))
         inserted = store.execute(
             "INSERT INTO keepsakes(event_id, memory_id, excerpt_sha256, reason, kept_at, until) "
             "VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT DO NOTHING",
@@ -204,7 +211,7 @@ def apply(store, entries, now):
             store.audit("memory.keepsake_kept", entry["memory_id"], entry["event_id"], now,
                         reason=entry["reason"])
         kept.add(entry["event_id"])
-    return kept, failed
+    return kept, failed - kept, displaced
 
 
 def release(store, event_ids):
