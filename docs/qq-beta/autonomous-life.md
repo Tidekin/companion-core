@@ -24,6 +24,9 @@ It grants no QZone source purpose or channel action. Reading results still requi
 successful, settled Life/Goal/Reader proof under this approval; ordinary historical observations
 do not inherit Life permission.
 
+The approval's `max_items` counts active decisions and drafts awaiting their channel.
+Completed `EXPLORE` and `CONTINUE` decisions stay in the decision history and release their slot.
+
 An instance owner can separately enable `life_shadow.share_own_readings` in the existing
 OwnerAuthority preview and activation flow. The policy must name the owner's private
 conversation and include `PRIVATE_MESSAGE_DRAFT`. The field defaults to false and is omitted

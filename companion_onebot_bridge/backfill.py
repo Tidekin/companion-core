@@ -91,7 +91,7 @@ async def backfill(runtime, core, onebot, wake):
     # before this Bridge bound it; anything earlier would be refused and stop uploads.
     bound = max(datetime.fromisoformat(record["at"]) for record in records
                 if record["kind"] in {"OWNER_BOUND", "OWNER_REBOUND"})
-    report = {"status": "COMPLETE", "added": 0, "read": 0, "skipped": {},
+    report = {"status": "COMPLETE", "added": 0, "held": 0, "read": 0, "skipped": {},
               "since": latest.isoformat() if latest else None, "oldest_read": None,
               "newest_read": None, "coverage": "UNKNOWN", "notices_recoverable": False}
 
@@ -104,6 +104,7 @@ async def backfill(runtime, core, onebot, wake):
         # An unavailable or unexpected history read must not stop live receiving.
         emit("owner_backfill", **{**report, "status": "UNAVAILABLE"})
         return {**report, "status": "UNAVAILABLE"}
+    received_at = runtime.clock()
     dated = sorted((m for m in messages if isinstance(m, dict) and type(m.get("time")) is int),
                    key=lambda m: m["time"])
     report["read"] = len(dated)
@@ -121,7 +122,6 @@ async def backfill(runtime, core, onebot, wake):
             skip("NOT_OWNER_MESSAGE")
             continue
         occurred = datetime.fromtimestamp(message["time"], UTC)
-        received_at = runtime.clock()
         if occurred < bound:
             skip("BEFORE_AUTHORITY")
             continue
@@ -138,9 +138,11 @@ async def backfill(runtime, core, onebot, wake):
             skip("ALREADY_CAPTURED")
             continue
         if held_inputs.waiting(runtime):
-            # Held frames keep their original receive time and must be admitted first;
-            # capturing a later message now would reorder the owner's conversation.
-            skip("BEHIND_HELD_INPUTS")
+            if held_inputs.hold(runtime, frame, received_at, PEER, backfill=True):
+                report["held"] += 1
+                wake.set()
+            else:
+                skip("ALREADY_HELD")
             continue
         prepared = await prepare_owner_input(runtime, core, onebot, frame, received_at, PEER)
         if prepared is None:

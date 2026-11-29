@@ -52,7 +52,7 @@ def device_view(context, public_key=None, *, registered=True):
         raise CoreError("NATIVE_DEVICE_SESSION_MISMATCH", 403)
     view = owner_authority.current(context.store, context.settings, context.clock, purpose="chat")
     if registered:
-        native_devices.current_identity(context.store, device_id, view)
+        native_devices.current_identity(context.store, device_id, view, session=context.session)
     return device_id, view
 
 
@@ -117,7 +117,13 @@ def _stage_images(context, event_id, images):
     from companion import agent_images
 
     store = context.store
+    previews = [native_images.encode_preview(data) for _, data, _ in images]
     with store.transaction():
+        # Serialize duplicate image submissions and keep the privacy read lock until
+        # all previews are on disk. Erasure takes the exclusive privacy lock.
+        if not store.one("SELECT 1 FROM events WHERE event_id=%s AND redacted=0 FOR UPDATE",
+                         (event_id,)):
+            raise CoreError("NATIVE_IMAGE_NOT_FOUND", 404)
         for slot, (mime, data, _) in enumerate(images):
             row = store.one("SELECT state FROM content_items WHERE owner_event_id = %s AND "
                             "kind = 'qq_image' AND slot = %s", (event_id, slot))
@@ -125,8 +131,7 @@ def _stage_images(context, event_id, images):
             if row is not None and row["state"] == "WAITING":
                 agent_images.accept_native(store, context.settings, context.clock, event_id,
                                            slot, data, mime)
-    for slot, (_, data, _) in enumerate(images):
-        native_images.save_preview(store, event_id, slot, data)
+            native_images.save_preview(store, event_id, slot, previews[slot])
 
 
 def image(context, event_id, slot):

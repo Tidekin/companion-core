@@ -8,7 +8,7 @@ time (authority check, recall check, reference reads, signature, inbox), so Core
 applies its own 30 s receive bound, authority activation time, policy expiry, recall,
 erasure and retention checks. Every held frame ends in one `INPUT_HOLD_CLOSED` record:
 
-- PROMOTED: captured as an ordinary `authenticated_onebot_ws` input;
+- PROMOTED: captured with its original WebSocket or authenticated history provenance;
 - DUPLICATE: the same message was already captured another way (live or backfill);
 - REJECTED: with a reason code (held too long, recalled, Core refused, OWNER STOP, ...).
 
@@ -65,7 +65,7 @@ def counts(runtime):
     return dict(runtime.db.execute("SELECT state,COUNT(*) FROM held_inputs GROUP BY state"))
 
 
-def hold(runtime, frame, received_at, peer):
+def hold(runtime, frame, received_at, peer, *, backfill=False):
     """Keep one owner message frame without Core; False when it is not one or already known."""
     runtime.verify(include_records=False)
     event = normalize(frame, runtime.config, now=received_at.timestamp())
@@ -87,6 +87,8 @@ def hold(runtime, frame, received_at, peer):
     record = {"authority": runtime.authority, "event_id": event_id,
               "frame_sha256": hashlib.sha256(text.encode()).hexdigest(),
               "received_at": received_at.isoformat(), "peer": list(peer)}
+    if backfill:
+        record["backfill"] = True
     runtime.spool.capacity(len(text.encode()) * 3)
     with runtime.db:
         runtime.append("INPUT_HELD", {"event_id": event_id,
@@ -143,7 +145,8 @@ async def promote_one(runtime, client, onebot):
                 _close(runtime, event_id, record, "REJECTED", reason)
                 return True
             runtime.persist_capture(prepared["event"], frame, received_at=received_at,
-                                    peer=tuple(record["peer"]), media=prepared["media"])
+                                    peer=tuple(record["peer"]), media=prepared["media"],
+                                    backfill=record.get("backfill", False))
         except httpx.HTTPStatusError as error:
             if transient(error):
                 raise

@@ -22,6 +22,29 @@ from source_reader.worker import read_result, tick
 from source_reader.worker_v1 import tick as tick_reading
 
 
+def probe_summary(result):
+    summary = {k: result[k] for k in ("status", "error_code", "used_requests", "used_bytes")
+               if k in result}
+    summary["items"] = []
+    for row in result["items"]:
+        evidence = row.get("reading") or row.get("article") or {}
+        quality = {k: evidence[k] for k in (
+            "level", "method", "fetched_at", "part", "subtitle_status", "truncated",
+            "response_sha256", "response_bytes",
+        ) if k in evidence}
+        quality["subtitle_count"] = len(evidence.get("subtitles", ()))
+        quality["image_count"] = len(evidence.get("images", ()))
+        quality["sources"] = [{k: source[k] for k in ("role", "bytes", "sha256") if k in source}
+                              for source in evidence.get("sources", ())]
+        for name in ("comments", "danmaku"):
+            group = evidence.get(name)
+            if isinstance(group, dict) and isinstance(group.get("items"), list):
+                quality[name + "_count"] = len(group["items"])
+        summary["items"].append({"text_chars": len(row["text"]),
+                                 "reading" if "reading" in row else "article": quality})
+    return summary
+
+
 def core_address(value):
     url = urlsplit(value)
     if (
@@ -92,9 +115,7 @@ async def main(args):
                 },
             )
             # Public probes record evidence/quality status, not a stored transcript.
-            for item in result["items"]:
-                item["text_chars"] = len(item.pop("text"))
-            print(json.dumps(result, ensure_ascii=False))
+            print(json.dumps(probe_summary(result), ensure_ascii=False))
             return
         token = os.environ.get("COMPANION_READER_TOKEN", "")
         if len(token) < 24 or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", args.adapter_id or ""):

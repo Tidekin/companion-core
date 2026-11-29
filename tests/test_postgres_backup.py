@@ -15,9 +15,11 @@ from companion.backup import backup, restore
 from companion.config import Settings
 from companion.contracts import Candidate, CoreError
 from companion.core import Core
+from companion.store import encode
 from companion.transport import enqueue
 from tests.conftest import Clock, FakeModel, ingest
 from tests.postgres_fixture import isolated_native
+from tests.support.moments import seed_moment
 
 
 @contextmanager
@@ -77,6 +79,10 @@ def test_native_restore_replays_newer_erasure_and_preserves_unknown_responsibili
             target, original_event = add_fact(core, 1, "测试行李放在青色柜子")
             independent, event = add_fact(core, 2, "独立收纳盒放在三楼")
             with core.store.transaction():
+                moment = seed_moment(core, "合成配图动态")
+                standing = seed_moment(core, "独立动态")
+                core.store.execute("UPDATE moments SET source_event_ids_json=%s WHERE moment_id=%s",
+                                   (encode([original_event["event_id"]]), moment))
                 erased_file = "content_" + "a" * 32
                 core.store.insert(
                     "content_items", item_id=erased_file, owner_event_id=original_event["event_id"],
@@ -111,6 +117,9 @@ def test_native_restore_replays_newer_erasure_and_preserves_unknown_responsibili
                     ("native-original-delivery-key", message),
                 )
             backup(source_info, archive, key)
+            newer = seed_moment(core, "晚于备份的动态")
+            core.store.execute("UPDATE moments SET source_event_ids_json=%s WHERE moment_id=%s",
+                               (encode([original_event["event_id"]]), newer))
             core.memory.decide(target, "forget", core.clock())
         with empty_restore_database(source_info) as destination:
             target_settings = settings(destination, tmp_path / "target-state", ledger)
@@ -120,10 +129,29 @@ def test_native_restore_replays_newer_erasure_and_preserves_unknown_responsibili
             forgotten.write_bytes(b"synthetic earlier attachment")
             unrelated = originals / ("content_" + "b" * 32 + ".raw")
             unrelated.write_bytes(b"synthetic independent attachment")
+            pictures = tmp_path / "target-state" / "moment-images"
+            pictures.mkdir()
+            removed = pictures / (moment + ".0.img")
+            partial = removed.with_suffix(".tmp")
+            other_picture = pictures / (standing + ".0.img")
+            unattributed = pictures / (newer + ".0.img")
+            independent_file = pictures / "operator-note.txt"
+            for item in (removed, partial, other_picture, unattributed, independent_file):
+                item.write_bytes(b"synthetic picture")
+            with pytest.raises(CoreError, match="RESTORE_MOMENT_IMAGE_VOLUME_MISMATCH"):
+                restore(archive, destination, key, ledger,
+                        state_directory=target_settings.state_directory)
+            assert all(item.is_file() for item in (removed, partial, unattributed, forgotten))
+            with psycopg.connect(destination.get_secret_value()) as observer:
+                assert observer.execute("SELECT to_regclass('moments')").fetchone() == (None,)
+            unattributed.unlink()  # Retry with the matching file volume.
             restore(
                 archive, destination, key, ledger, state_directory=target_settings.state_directory
             )
             assert not forgotten.exists()
+            assert not removed.exists() and not partial.exists()
+            assert other_picture.read_bytes() == b"synthetic picture"
+            assert independent_file.read_bytes() == b"synthetic picture"
             assert unrelated.read_bytes() == b"synthetic independent attachment"
             with Core(target_settings, FakeModel(), Clock()) as core:
                 core.settings.memory_enabled = True

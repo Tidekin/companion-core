@@ -36,6 +36,49 @@ def test_moment_reference_is_well_formed():
             MomentRef(**value)
 
 
+def test_long_thread_pages_preserve_pairs_and_latest_reply_context(client, core, tmp_path):
+    from companion.store import encode
+    from companion.transport import enqueue
+
+    owner_with_moments(core, tmp_path)
+    key = Ed25519PrivateKey.generate()
+    headers, authority = enroll(client, key)
+    post = seed_moment(core, "合成动态")
+    sent, first = send(client, core, headers, authority, key, "1",
+                       {"kind": "comment", "moment_id": post})
+    assert sent.status_code == 202
+    # Seed the shape of committed native inputs so the read case is independent
+    # of the live owner's input quota and does not dispatch a model call.
+    original = core.store.one("SELECT conversation_id,reply_revision FROM events WHERE event_id=%s",
+                              (first,))
+    conversation = original["conversation_id"]
+    with core.store.transaction():
+        for i in range(2, 64):
+            event_id = f"evt_comment_{i}"
+            body = {"text": str(i), "moment": {"kind": "comment", "moment_id": post}}
+            core.store.insert("events", event_id=event_id, schema_version=1, source="native.chat",
+                              source_event_id=event_id, conversation_id=conversation,
+                              actor_id="owner", event_type="message.received",
+                              occurred_at=core.clock(), ingested_at=core.clock(),
+                              reply_revision=original["reply_revision"],
+                              privacy_scope="private", trace_id=event_id, body_json=encode(body))
+            core.store.insert("jobs", job_id="job_" + event_id, event_id=event_id, kind="chat",
+                              state="SUCCEEDED", idempotency_key=event_id, created_at=core.clock(),
+                              updated_at=core.clock())
+        message = enqueue(core.store, "evt_comment_3", conversation, "第3条的回复", core.clock(),
+                          key="third-comment-reply")
+        core.store.execute("UPDATE outbox SET state='SENT' WHERE message_id=%s", (message,))
+    path = f"/v1/console/chat/moments/{post}/comments"
+    newer = client.get(path, headers=headers).json()
+    assert [item["text"] for item in newer["items"]] == [str(i) for i in range(4, 64)]
+    older = client.get(path, params={"before": newer["next_cursor"]}, headers=headers).json()
+    assert [item["text"] for item in older["items"]] == ["1", "2", "3", "第3条的回复"]
+    assert older["next_cursor"] is None
+    recent = moments.thread_events(core.store, post, before_event="evt_comment_63")
+    assert [item["event_id"] for item in reversed(recent)] == [
+        f"evt_comment_{i}" for i in range(57, 63)]
+
+
 def test_owner_post_and_comment_stay_out_of_the_chat_and_under_their_moment(
     client, core, tmp_path,
 ):

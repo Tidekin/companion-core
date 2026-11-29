@@ -21,7 +21,6 @@ from tests.native_continuous_support import frame, host
 from tests.support.cumulative_budget import policy, view
 from tests.support.cumulative_window import bind_policy
 from tests.support.live_text_window import live_clients, live_fixture
-from tests.support.paid_model import approved_live
 
 
 @asynccontextmanager
@@ -33,9 +32,7 @@ async def native_quota(core, tmp_path, **changes):
         await ws.send(frame(number, text="这次讨论读书安排。"))
         await ws.wait_closed()
 
-    approved_live(core, tmp_path, max_output_tokens=4096, )
-    scope = policy(core, **changes)
-    async with host(core, tmp_path, source, paid_options={"cumulative": scope}) as values:
+    async with host(core, tmp_path, source, cumulative_limits=changes) as values:
         yield values
 
 

@@ -55,7 +55,8 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
   List<OutgoingImage> draftImages = [];
   bool posting = false;
   final openThreads = <String>{};
-  final threads = <String, List<MomentComment>>{};
+  final threads = <String, MomentCommentPage>{};
+  final loadingThreads = <String>{};
   final commentFields = <String, TextEditingController>{};
 
   ChatBackend get _backend =>
@@ -95,11 +96,24 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
           final present = {
             for (final moment in [...visible, ...past]) moment.id,
           };
-          final open = <String, List<MomentComment>>{};
+          final open = <String, MomentCommentPage>{};
           for (final id in openThreads.toList()) {
             if (!mounted || revision != feedRevision) break;
             if (present.contains(id)) {
-              open[id] = await _backend.momentComments(id);
+              final depth = threads[id]?.items.length ?? 0;
+              var comments = await _backend.momentComments(id);
+              final entries = [...comments.items];
+              while (mounted &&
+                  revision == feedRevision &&
+                  entries.length < depth &&
+                  comments.nextCursor != null) {
+                comments = await _backend.momentComments(
+                  id,
+                  before: comments.nextCursor,
+                );
+                entries.insertAll(0, comments.items);
+              }
+              open[id] = (items: entries, nextCursor: comments.nextCursor);
             }
           }
           if (!mounted || revision != feedRevision) continue;
@@ -225,6 +239,35 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
     openThreads.add(moment.id);
     setState(() {});
     await load();
+  }
+
+  Future<void> olderComments(String id) async {
+    final thread = threads[id];
+    if (thread == null ||
+        thread.nextCursor == null ||
+        !loadingThreads.add(id)) {
+      return;
+    }
+    setState(() {});
+    final revision = feedRevision;
+    try {
+      final page = await _backend.momentComments(id, before: thread.nextCursor);
+      if (!mounted || revision != feedRevision || !openThreads.contains(id)) {
+        return;
+      }
+      setState(() {
+        threads[id] = (
+          items: [...page.items, ...thread.items],
+          nextCursor: page.nextCursor,
+        );
+      });
+    } catch (failure) {
+      if (mounted && revision == feedRevision) {
+        setState(() => error = _failure(failure));
+      }
+    } finally {
+      if (mounted) setState(() => loadingThreads.remove(id));
+    }
   }
 
   Future<void> comment(Moment moment) async {
@@ -404,13 +447,20 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
       moment.id,
       TextEditingController.new,
     );
-    final entries = threads[moment.id] ?? const <MomentComment>[];
+    final thread = threads[moment.id];
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 4, 8, 6),
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
-          for (final entry in entries)
+          if (thread?.nextCursor != null)
+            TextButton(
+              onPressed: loadingThreads.contains(moment.id)
+                  ? null
+                  : () => olderComments(moment.id),
+              child: const Text('查看更早的评论'),
+            ),
+          for (final entry in thread?.items ?? const <MomentComment>[])
             Padding(
               padding: const EdgeInsets.only(bottom: 4),
               child: Text.rich(

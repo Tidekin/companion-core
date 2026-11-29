@@ -3,6 +3,7 @@
 import json
 from contextlib import asynccontextmanager
 from datetime import datetime
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -13,8 +14,23 @@ from companion.core import Core
 from companion.reply_segments import SegmentedReplyConfig
 from tests.conftest import run
 from tests.native_continuous_support import answer, frame, host
-from tests.support.cumulative_budget import policy
-from tests.support.paid_model import approved_live
+
+
+@pytest.fixture
+def native_wall_clock(monkeypatch, request):
+    # Both ends of the synthetic socket stamp the same instant. The Core fixture
+    # starts in October, so constructing the account scope before host() is observable.
+    instant = datetime.fromisoformat(request.param + "T00:00:01+08:00")
+
+    class WireClock:
+        @staticmethod
+        def now(zone):
+            return instant.astimezone(zone)
+
+    monkeypatch.setattr("tests.native_continuous_support.datetime", WireClock)
+    monkeypatch.setattr("companion_onebot_bridge.app.datetime", WireClock)
+    monkeypatch.setattr("companion_onebot_bridge.event_normalizer.time",
+                        SimpleNamespace(time=instant.timestamp))
 
 
 @asynccontextmanager
@@ -28,11 +44,9 @@ async def group(core, tmp_path, period, allowance):
     def protocol(request):
         protocol_calls.append(request.url.path)
 
-    approved_live(core, tmp_path, max_output_tokens=4096, )
-    scope = policy(core, **{period: {"send_attempts": allowance}})
     async with host(core, tmp_path, source,
         policy=SegmentedReplyConfig(min_chars=4, max_segments=2, interval_ms=0),
-        paid_options={"cumulative": scope}, protocol_reply=protocol,
+        cumulative_limits={period: {"send_attempts": allowance}}, protocol_reply=protocol,
         model_reply=lambda request: answer("第一段独立回复。\n第二段独立回复。")) as (
         bridge, _, sends, calls,
     ):
@@ -57,7 +71,10 @@ def send_operations(core):
 
 
 @pytest.mark.parametrize("period", ["window", "day", "month", "account"])
-def test_first_fragment_requires_allowance_for_entire_native_group(core, tmp_path, period):
+@pytest.mark.parametrize("native_wall_clock", ["2026-12-01"], indirect=True)
+def test_first_fragment_requires_allowance_for_entire_native_group(
+    core, tmp_path, period, native_wall_clock,
+):
     async def scenario():
         async with group(core, tmp_path, period, 1) as (bridge, sends, protocol_calls, rows):
             usage = core.store.rows("SELECT * FROM model_usage")
@@ -76,8 +93,9 @@ def test_first_fragment_requires_allowance_for_entire_native_group(core, tmp_pat
 
 
 @pytest.mark.parametrize("period", ["window", "day", "month", "account"])
+@pytest.mark.parametrize("native_wall_clock", ["2027-01-01"], indirect=True)
 def test_exact_group_quota_reuses_ack_prefix_after_restart_and_idempotent_check(
-    core, tmp_path, period,
+    core, tmp_path, period, native_wall_clock,
 ):
     async def scenario():
         async with group(core, tmp_path, period, 2) as (bridge, sends, _, rows):

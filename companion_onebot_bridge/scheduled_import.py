@@ -1,6 +1,5 @@
 """Scheduled authenticated history backfill; asset acquisition stays in MemePump."""
 
-import asyncio
 import json
 import logging
 from datetime import UTC, datetime
@@ -68,29 +67,23 @@ def schedule_import_job(
     onebot,
     wake,
     enabled: bool = True,
-    loop: asyncio.AbstractEventLoop = None,
 ):
     """Register daily backfill job at 03:30."""
     if not enabled:
         logger.info("Scheduled meme import is disabled")
         return
 
-    def job():
-        if loop is None:
-            event_loop = asyncio.get_event_loop()
-        else:
-            event_loop = loop
-        event_loop.create_task(run_scheduled_backfill(runtime, core, onebot, wake))
-
-    schedule.every().day.at("03:30").do(job)
     logger.info("Scheduled meme import registered (daily at 03:30 via backfill)")
+    return schedule.Scheduler().every().day.at("03:30").do(
+        run_scheduled_backfill, runtime, core, onebot, wake)
 
 
-async def run_scheduler_loop(stop):
+async def run_scheduler_loop(stop, job=None):
     """Background task for scheduled jobs."""
     from .app import pause
 
     while not stop.is_set():
-        schedule.run_pending()
+        if job is not None and job.should_run:
+            await job.run()
         # A stop must not wait out the minute: drain cancels loops after its grace.
         await pause(stop, 60)

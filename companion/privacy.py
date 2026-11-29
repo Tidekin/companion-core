@@ -678,6 +678,20 @@ class ErasureLedger:
                 "SELECT 1 FROM privacy_erasure_ledger WHERE erasure_id = %s",
                 (record["erasure_id"],),
             )
+            if applied and (entries := record.get("keepsakes")):
+                # Earlier journals could award the same message twice and drop both evidence
+                # links. An already-erased excerpt cannot be recovered from its hash.
+                if len({entry["event_id"] for entry in entries}) < len(entries):
+                    orphaned = store.rows(
+                        "SELECT memory_id FROM memories m WHERE memory_id=ANY(%s::text[]) "
+                        "AND status IN ('HYPOTHESIS','CONFIRMED') AND confidence>0 AND NOT EXISTS "
+                        "(SELECT 1 FROM memory_evidence e WHERE e.memory_id=m.memory_id "
+                        "AND e.polarity=1)", ([entry["memory_id"] for entry in entries],))
+                    if orphaned:
+                        self.expire_memory_evidence(store, {
+                            **record, "event_ids": [],
+                            "memory_ids": [row["memory_id"] for row in orphaned]})
+                        advance_epoch(store)
             # Older releases marked deletion complete before resolving date aliases.
             # Recompute remaining copies even in snapshots taken after that deletion.
             remaining_diary_copies = record.get("target_type") == "diary" and diary_copies(
@@ -869,11 +883,11 @@ class ErasureLedger:
 
         from companion.history_import import erasure_roots
 
-        kept = set()
+        kept, displaced = set(), set()
         if record.get("target_type") == "raw_retention" and record.get("keepsakes"):
             from companion import keepsakes
 
-            kept, failed = keepsakes.apply(store, record["keepsakes"], record["at"])
+            kept, failed, displaced = keepsakes.apply(store, record["keepsakes"], record["at"])
             record = {**record, "event_ids": sorted(set(record["event_ids"]) | failed)}
         roots = erasure_roots(store, record["event_ids"])
         event_ids = (
@@ -881,7 +895,7 @@ class ErasureLedger:
             if record.get("target_type") == "raw_retention"
             else dependent_events(store, roots)
         )
-        memory_ids = set(record["memory_ids"])
+        memory_ids = set(record["memory_ids"]) | displaced
         for event_id in event_ids:
             memory_ids.update(
                 row["memory_id"]
@@ -1216,10 +1230,12 @@ class ErasureLedger:
                     (memory_id,),
                 )
             ]
-            valid = any(
-                not expired_sources(store, [source], record["retention_cutoff"])
-                for source in sources
-            )
+            valid = any(not expired_sources(store, [source], record["retention_cutoff"])
+                        for source in sources)
+            if not valid and sources:
+                valid = store.one(
+                    "SELECT 1 FROM keepsakes WHERE memory_id=%s AND event_id=ANY(%s::text[]) "
+                    "AND (until IS NULL OR until>%s)", (memory_id, sources, record["at"]))
             store.execute("DELETE FROM memory_revisions WHERE memory_id = %s", (memory_id,))
             if not valid:
                 store.execute(

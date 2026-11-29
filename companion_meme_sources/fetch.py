@@ -83,6 +83,40 @@ class PublicFetcher:
             raise ValueError("MEME_QUERY_LIMIT")
         self.usage.queries += 1
 
+    async def _request(self, delegate, target, addresses, token):
+        headers = {"Host": target.host, "Accept-Encoding": "identity"}
+        if target.host == "api.github.com":
+            headers["User-Agent"] = "Companion-Core-meme-discovery/1"
+        if token:
+            headers["X-Subscription-Token"] = token
+        for index, address in enumerate(addresses):
+            await self.check()
+            if self.usage.requests >= self.limits.requests:
+                raise ValueError("MEME_REQUEST_LIMIT")
+            self.usage.requests += 1
+            pinned = target.copy_with(host=address)
+            request = httpx.Request("GET", pinned, headers=headers, extensions={
+                "sni_hostname": target.host,
+                "timeout": dict.fromkeys(("connect", "read", "write", "pool"), 5),
+            })
+            headers_started = False
+
+            async def trace(name, info, request=request, pinned=pinned):
+                nonlocal headers_started
+                if name.endswith("send_request_headers.started"):
+                    headers_started = True
+                    await self.check()
+                    if (request.url != pinned or request.headers.get("Host") != target.host
+                        or request.extensions.get("sni_hostname") != target.host):
+                        raise ValueError("MEME_DESTINATION_CHANGED")
+
+            request.extensions["trace"] = trace
+            try:
+                return await delegate.handle_async_request(request), address
+            except (httpx.ConnectError, httpx.ConnectTimeout):
+                if headers_started or index + 1 == len(addresses):
+                    raise
+
     async def get(self, url, max_bytes, *, token=None, redirects=True):
         url = public_url(url)
         requested_url, hops = url, []
@@ -97,37 +131,12 @@ class PublicFetcher:
                     addresses = await self.resolver(target.host, 443)
                     if not addresses or any(not global_address(ip) for ip in addresses):
                         raise ValueError("MEME_NONPUBLIC_ADDRESS")
-                    await self.check()
-                    if self.usage.requests >= self.limits.requests:
-                        raise ValueError("MEME_REQUEST_LIMIT")
-                    self.usage.requests += 1
-                    headers = {"Host": target.host, "Accept-Encoding": "identity"}
-                    if target.host == "api.github.com":
-                        headers["User-Agent"] = "Companion-Core-meme-discovery/1"
-                    if token:
-                        headers["X-Subscription-Token"] = token
-                    request = httpx.Request(
-                        "GET", target.copy_with(host=addresses[0]), headers=headers,
-                        extensions={"sni_hostname": target.host,
-                                    "timeout": dict.fromkeys(
-                                        ("connect", "read", "write", "pool"), 5)},
-                    )
-
-                    async def trace(name, info, request=request, target=target, pin=addresses[0]):
-                        if name.endswith("send_request_headers.started"):
-                            await self.check()
-                            if (request.url != target.copy_with(host=pin)
-                                or request.headers.get("Host") != target.host
-                                or request.extensions.get("sni_hostname") != target.host):
-                                raise ValueError("MEME_DESTINATION_CHANGED")
-
-                    request.extensions["trace"] = trace
-                    response = await delegate.handle_async_request(request)
+                    response, address = await self._request(delegate, target, addresses, token)
                     try:
                         await self.check()
                         if sum(len(k) + len(v) for k, v in response.headers.raw) > 16384:
                             raise ValueError("MEME_HEADERS_LIMIT")
-                        hops.append(FetchHop(str(target), addresses[0], response.status_code))
+                        hops.append(FetchHop(str(target), address, response.status_code))
                         if response.status_code in {301, 302, 303, 307, 308}:
                             locations = response.headers.get_list("location")
                             if token or not redirects or hop == 3 or len(locations) != 1:

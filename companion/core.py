@@ -720,18 +720,17 @@ class Core(DomainRuntime):
             ref = turn.body["moment"]
             subject = moments.target(s, ref.get("moment_id") or job["event_id"])
             if subject is not None:
-                earlier = [] if ref["kind"] == "post" else [
+                preceding = [] if ref["kind"] == "post" else moments.thread_events(
+                    s, subject["id"], before_event=job["event_id"])
+                earlier = [
                     {"owner": json.loads(row["body_json"]).get("text", ""),
                      "you": moments.replies(s, row["event_id"])}
-                    for row in moments.thread_events(s, subject["id"],
-                                                     before_event=job["event_id"])]
+                    for row in reversed(preceding)]
                 selection.add(moments.CONTEXT_HEADING, {
                     "rules": moments.REPLY_RULES[ref["kind"]],
                     "moment": {k: subject[k] for k in ("author", "text", "created_at")},
-                    "earlier_comments": earlier[-6:]},
-                    {*subject["source_event_ids"],
-                     *[row["event_id"] for row in moments.thread_events(
-                         s, subject["id"], before_event=job["event_id"])]},
+                    "earlier_comments": earlier},
+                    {*subject["source_event_ids"], *(row["event_id"] for row in preceding)},
                     priority=context_selection.TOPIC, required=True, module="moments")
         if (cfg.mood_enabled and job["kind"] == "chat" and turn.permits("expression")
             and affect["state"].get("engagement") != "pause"):

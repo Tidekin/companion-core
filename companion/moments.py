@@ -201,11 +201,11 @@ def erase_ids(store, moment_ids):
     from companion import moment_images
 
     moment_images.erase(store, moment_ids)
-    for moment_id in moment_ids:
-        store.execute(
-            "UPDATE moments SET text = '', content_sha256 = '', source_event_ids_json = '[]', "
-            "state = 'ERASED' WHERE moment_id = %s", (moment_id,))
-    if moment_ids:
+    if moment_ids and store.execute(
+        "UPDATE moments SET text='', content_sha256='', source_event_ids_json='[]', "
+        "state='ERASED' WHERE moment_id=ANY(%s::text[]) AND (state<>'ERASED' "
+        "OR text<>'' OR content_sha256<>'' OR source_event_ids_json<>'[]')", (list(moment_ids),)
+    ):
         advance_epoch(store)
 
 
@@ -266,14 +266,15 @@ def target(store, moment_id):
     return row and _owner_post(row)
 
 
-def thread_events(store, moment_id, *, before_event=None):
-    """Owner comments under one moment, oldest first, optionally only before one event."""
+def thread_events(store, moment_id, *, before=None, before_event=None, limit=6):
+    """Nearest preceding owner comments, newest first. Sequence is stable across pages."""
     return store.rows(
         _INPUTS + "AND e.redacted = 0 AND e.body_json::jsonb #>> '{moment,kind}' = 'comment' "
         "AND e.body_json::jsonb #>> '{moment,moment_id}' = %s "
+        "AND (%s::bigint IS NULL OR e.record_sequence < %s) "
         "AND (CAST(%s AS TEXT) IS NULL OR e.record_sequence < (SELECT record_sequence FROM "
-        "events WHERE event_id = %s)) ORDER BY e.record_sequence LIMIT 60",
-        (moment_id, before_event, before_event))
+        "events WHERE event_id = %s)) ORDER BY e.record_sequence DESC LIMIT %s",
+        (moment_id, before, before, before_event, before_event, limit))
 
 
 def replies(store, event_id):
@@ -287,20 +288,25 @@ def replies(store, event_id):
     return "\n".join(texts)
 
 
-def comments(store, moment_id):
-    """The thread under a moment: her reply to an owner post, then each comment and reply."""
+def comments(store, moment_id, *, before=None, limit=60):
+    """One chronological page of comment/reply pairs; older pages precede this one."""
+    if not 1 <= limit <= 60 or (before is not None and not 1 <= before < 2**63):
+        raise CoreError("INVALID_PAGE", 400)
     if target(store, moment_id) is None:
         raise CoreError("MOMENT_NOT_FOUND", 404)
     items = []
-    if not moment_id.startswith("moment_") and (text := replies(store, moment_id)):
+    rows = thread_events(store, moment_id, before=before, limit=limit + 1)
+    cursor = str(rows[limit - 1]["record_sequence"]) if len(rows) > limit else None
+    if (cursor is None and not moment_id.startswith("moment_")
+            and (text := replies(store, moment_id))):
         items.append({"author": "companion", "text": text, "reply_to": moment_id})
-    for row in thread_events(store, moment_id):
+    for row in reversed(rows[:limit]):
         body = json.loads(row["body_json"])
         items.append({"id": row["event_id"], "author": "owner", "text": body.get("text", ""),
                       "created_at": row["occurred_at"], "images": _images(body)})
         if text := replies(store, row["event_id"]):
             items.append({"author": "companion", "text": text, "reply_to": row["event_id"]})
-    return items
+    return {"items": items, "next_cursor": cursor}
 
 
 def comment_counts(store, moment_ids):

@@ -108,13 +108,17 @@ python bank.py freeze --round R               # validates, then hashes everythin
 python smoke.py --round R                     # optional, on an already exposed bank
 python prepare.py arms --round R              # parser probe, frozen snapshots, execution freeze
 python run.py --round R                       # lifecycle, native arms, RAG, answer freeze
-python run.py --round R --resume              # after a RAG stop: closes attempted, continues
+python run.py --round R --resume              # verify native completion, then continue references
 python grade.py --round R                     # blind judging with the configured rubric
 python report.py --round R --prepare-review   # writes grading/review-selection.json
 #   review: write grading/review.jsonl (every selected key) and overrides.jsonl (changes)
 <python with matplotlib> report.py --round R  # results.json, summary.json, charts, HTML
 python diagnose.py --round R                  # evidence chain by required fields
 ```
+
+Resume checks every native worker's exit code, terminal answer coverage and native accounting
+before starting a reference or control. An existing answer freeze is verified in place so
+completed blind grades retain their original keys.
 
 `grade.py --rubric v2 --out grading-v2` regrades a finished round into a new directory;
 `report.py --grading grading-v2` and `diagnose.py --grading grading-v2` read it.

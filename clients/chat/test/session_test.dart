@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'dart:typed_data';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -30,6 +31,20 @@ class PagedResume extends DemoBackend {
     if (!reachedLastPage.isCompleted) reachedLastPage.complete();
     await lastPage.future;
     return {'items': [], 'next_before': null};
+  }
+}
+
+class SizeLimitedBackend extends DemoBackend {
+  SizeLimitedBackend(super.bot);
+  int rejectedUploads = 0;
+
+  @override
+  Future<String> submit(PendingMessage message) {
+    if (message.images.isNotEmpty) {
+      rejectedUploads++;
+      throw const BackendError('NATIVE_IMAGE_TOO_LARGE', status: 413);
+    }
+    return super.submit(message);
   }
 }
 
@@ -138,6 +153,28 @@ void main() {
     await stuck;
     expect(a.state.turns.single.text, 'only A');
   });
+
+  test(
+    'an oversized photo can be discarded and later messages are sent',
+    () async {
+      final backend = SizeLimitedBackend(bot('photo'));
+      final session = await create('photo', backend);
+      await session.send(
+        'photo',
+        images: [
+          (bytes: Uint8List.fromList([1, 2]), mimeType: 'image/png'),
+        ],
+      );
+      await session.send('下一条');
+      await session.login('owner');
+      await session.sync();
+      expect(backend.rejectedUploads, 1);
+      expect(session.state.turns.single.text, '下一条');
+      expect(session.state.pending.single.error, 'NATIVE_IMAGE_TOO_LARGE');
+      await session.discardRejected();
+      expect(session.state.pending, isEmpty);
+    },
+  );
 
   test('lost acceptance retries original immutable packet without a second generation', () async {
     final backend = DemoBackend(bot('a'));

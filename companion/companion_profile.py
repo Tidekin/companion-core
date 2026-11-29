@@ -123,8 +123,9 @@ def _ensure(store, settings, now):
             "'system',%s)", (uid("pchg"), name, now))
     store.execute("INSERT INTO companion_profile_settings (singleton,updated_at) "
                   "VALUES ('self',%s) ON CONFLICT (singleton) DO NOTHING", (now,))
-    return dict(store.one("SELECT " + ",".join(PROFILE_FIELDS) + " FROM companion_profile "
-                          "WHERE singleton='self' FOR UPDATE"))
+    profile = store.one("SELECT " + ",".join(PROFILE_FIELDS) + " FROM companion_profile "
+                        "WHERE singleton='self' FOR UPDATE")
+    return dict(profile), bool(created)
 
 
 def _change(store, change_id):
@@ -202,6 +203,7 @@ def update_by_companion(store, settings, now, *, expected_revision, note, job_id
 
     _require_write(store)
     key = f"{job_id}:{tool_call_id}"
+    profile, _ = _ensure(store, settings, now)
     previous = store.one("SELECT change_id FROM companion_profile_changes "
                          "WHERE idempotency_key=%s", (key,))
     if previous:
@@ -212,7 +214,6 @@ def update_by_companion(store, settings, now, *, expected_revision, note, job_id
                 "profile": {"revision": change["new_revision"],
                             "display_name": change["new_name"],
                             "avatar_asset_id": change["new_avatar_asset_id"]}}
-    profile = _ensure(store, settings, now)
     public = _public(profile)
     if display_name is None and avatar_asset_id is None:
         return {"status": "validation_failed", "field": "display_name",
@@ -254,18 +255,48 @@ def update_by_companion(store, settings, now, *, expected_revision, note, job_id
 
 def set_avatar(store, settings, now, *, asset_id, expected_revision, operation_id):
     """The owner sets an uploaded avatar directly; recorded as an owner revision."""
+    return _choose_avatar(store, settings, now, expected_revision, operation_id,
+                          asset_id=asset_id)[1]
+
+
+def upload_avatar(store, settings, now, *, data, mime, operation_id, expected_revision):
+    """Register the upload and optionally select it within the same transaction."""
     from companion import companion_avatar
 
-    _require_write(store)
-    # Compare with what the owner saw: revision 0 is the not-yet-created initial view.
-    seen = current(store, settings)["revision"]
-    profile = _ensure(store, settings, now)
-    previous = store.one("SELECT change_id FROM companion_profile_changes "
+    if expected_revision is None:
+        asset = companion_avatar.create(store, now, data=data, mime=mime, operation_id=operation_id)
+        result = {}
+    else:
+        asset, updated = _choose_avatar(store, settings, now, expected_revision, operation_id,
+                                        upload=(data, mime))
+        result = {"profile": updated}
+    return {**result, "asset": {key: asset[key] for key in ("asset_id", "width", "height",
+                                                             "created_at")}}
+
+
+def _choose_avatar(store, settings, now, expected_revision, operation_id, *, asset_id=None,
+                   upload=None):
+    from companion import companion_avatar
+
+    profile, created = _ensure(store, settings, now)
+    previous = store.one("SELECT change_id,new_avatar_asset_id,restored_from_change_id "
+                         "FROM companion_profile_changes "
                          "WHERE idempotency_key=%s", ("owner:" + operation_id,))
-    if previous:
-        return {"change_id": previous["change_id"], **view(store, settings)}
-    if expected_revision != seen:
+    if not previous and expected_revision != (0 if created else profile["revision"]):
         raise CoreError("PROFILE_REVISION_CONFLICT", 409)
+    if previous and previous["restored_from_change_id"] is not None:
+        raise CoreError("IDEMPOTENCY_CONFLICT", 409)
+    asset = None
+    if upload is not None:
+        data, mime = upload
+        asset = companion_avatar.create(
+            store, now, data=data, mime=mime, operation_id=operation_id,
+            expected_asset=previous["new_avatar_asset_id"] if previous else None)
+        asset_id = asset["asset_id"]
+    if previous:
+        if previous["new_avatar_asset_id"] != asset_id:
+            raise CoreError("IDEMPOTENCY_CONFLICT", 409)
+        return asset, {"change_id": previous["change_id"], **view(store, settings)}
     if (not isinstance(asset_id, str) or not companion_avatar.ASSET_ID.fullmatch(asset_id)
             or companion_avatar.ready(store, asset_id) is None):
         raise CoreError("PROFILE_ASSET_UNAVAILABLE", 410)
@@ -273,7 +304,7 @@ def set_avatar(store, settings, now, *, asset_id, expected_revision, operation_i
         raise CoreError("PROFILE_NO_CHANGE", 409)
     change_id, _ = _commit(store, profile, now, actor="owner", avatar=asset_id,
                            idempotency_key="owner:" + operation_id, operation_id=operation_id)
-    return {"change_id": change_id, **view(store, settings)}
+    return asset, {"change_id": change_id, **view(store, settings)}
 
 
 def update_settings(store, settings, now, *, expected_settings_revision, auto_name=None,
@@ -281,11 +312,10 @@ def update_settings(store, settings, now, *, expected_settings_revision, auto_na
     """Owner switches; they affect only future companion commits."""
     _require_write(store)
     # Compare with what the owner saw: revision 0 is the not-yet-created default row.
-    seen = owner_settings(store)["settings_revision"]
-    _ensure(store, settings, now)
-    if expected_settings_revision != seen:
-        raise CoreError("PROFILE_SETTINGS_REVISION_CONFLICT", 409)
+    _, created = _ensure(store, settings, now)
     owner = owner_settings(store)
+    if expected_settings_revision != (0 if created else owner["settings_revision"]):
+        raise CoreError("PROFILE_SETTINGS_REVISION_CONFLICT", 409)
     store.execute(
         "UPDATE companion_profile_settings SET auto_name=%s, auto_avatar=%s, "
         "settings_revision=settings_revision+1, updated_at=%s WHERE singleton='self'",
@@ -298,9 +328,8 @@ def set_alias(store, settings, now, *, expected_settings_revision, alias):
     """The owner's own name for the companion; it never changes the display name."""
     _require_write(store)
     # Compare with what the owner saw: revision 0 is the not-yet-created default row.
-    seen = owner_settings(store)["settings_revision"]
-    _ensure(store, settings, now)
-    if expected_settings_revision != seen:
+    _, created = _ensure(store, settings, now)
+    if expected_settings_revision != (0 if created else owner_settings(store)["settings_revision"]):
         raise CoreError("PROFILE_SETTINGS_REVISION_CONFLICT", 409)
     if alias is not None:
         try:
@@ -316,10 +345,12 @@ def set_alias(store, settings, now, *, expected_settings_revision, alias):
 def restore(store, settings, now, *, change_id, expected_revision, pause_name, operation_id):
     """Restore an earlier name as a new owner revision; history is never rewritten."""
     _require_write(store)
-    profile = _ensure(store, settings, now)
-    previous = store.one("SELECT change_id FROM companion_profile_changes "
+    profile, _ = _ensure(store, settings, now)
+    previous = store.one("SELECT change_id,restored_from_change_id FROM companion_profile_changes "
                          "WHERE idempotency_key=%s", ("owner:" + operation_id,))
     if previous:
+        if previous["restored_from_change_id"] != change_id:
+            raise CoreError("IDEMPOTENCY_CONFLICT", 409)
         return {"change_id": previous["change_id"], **view(store, settings)}
     if expected_revision != profile["revision"]:
         raise CoreError("PROFILE_REVISION_CONFLICT", 409)

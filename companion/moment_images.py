@@ -41,16 +41,33 @@ RULES = ("\nallowed_destinations含PRIVATE_MOMENT且moment_images为true时，�
          "不画主人、真实人物或照片，不写文字和链接；不配图就省略。text里不要说配了图。")
 
 
-def directory(store):
-    return Path(store.state_directory).resolve() / "moment-images"
+def directory(store, *, state_directory=None):
+    root = store.state_directory if state_directory is None else state_directory
+    root = Path(root).resolve() / "moment-images"
+    if root.is_symlink() or (root.exists() and (root.resolve() != root or not root.is_dir())):
+        raise CoreError("MOMENT_IMAGE_NOT_FOUND", 404)
+    return root
 
 
-def _path(store, moment_id, slot):
+def stored_moments(state_directory):
+    """IDs owned by the picture spool, including an interrupted publication's partial file."""
+    root = directory(None, state_directory=state_directory)
+    if not root.exists():
+        return set()
+    found = set()
+    for path in root.iterdir():
+        moment_id, _, suffix = path.name.partition(".")
+        if MOMENT_ID.fullmatch(moment_id) and suffix in {"0.img", "0.tmp"}:
+            if path.is_symlink() or not path.is_file():
+                raise CoreError("RESTORE_MOMENT_IMAGE_VOLUME_MISMATCH", 409)
+            found.add(moment_id)
+    return found
+
+
+def _path(store, moment_id, slot, *, state_directory=None):
     if not MOMENT_ID.fullmatch(moment_id) or slot != 0:
         raise CoreError("MOMENT_IMAGE_NOT_FOUND", 404)
-    root = directory(store)
-    if root.is_symlink() or (root.exists() and not root.is_dir()):
-        raise CoreError("MOMENT_IMAGE_NOT_FOUND", 404)
+    root = directory(store, state_directory=state_directory)
     target = root / f"{moment_id}.{slot}.img"
     if target.is_symlink():
         raise CoreError("MOMENT_IMAGE_NOT_FOUND", 404)
@@ -68,11 +85,8 @@ def _write(store, moment_id, slot, data):
     os.replace(partial, target)
 
 
-def _remove(store, moment_id, slot):
-    try:
-        target = _path(store, moment_id, slot)
-    except CoreError:
-        return
+def discard(store, moment_id, slot, *, state_directory=None):
+    target = _path(store, moment_id, slot, state_directory=state_directory)
     target.unlink(missing_ok=True)
     target.with_suffix(".tmp").unlink(missing_ok=True)
 
@@ -186,7 +200,7 @@ def _recover(store, moment_id, now):
                 store.execute("UPDATE model_usage SET state='UNKNOWN' WHERE request_id=%s",
                               (usage_id,))
             cloud_budget.sync_reference(store, "model", usage_id)
-        _remove(store, moment_id, 0)
+        discard(store, moment_id, 0)
         if row["state"] != "ERASED":
             store.execute("UPDATE moment_images SET state=%s,error_code=%s,updated_at=%s "
                           "WHERE moment_id=%s AND slot=0", (
@@ -369,7 +383,7 @@ def erase(store, moment_ids):
     for row in store.rows("SELECT moment_id, slot FROM moment_images "
                           "WHERE moment_id = ANY(%s::text[]) ORDER BY moment_id, slot FOR UPDATE",
                           (sorted(moment_ids),)):
-        _remove(store, row["moment_id"], row["slot"])
+        discard(store, row["moment_id"], row["slot"])
     store.execute("UPDATE moment_images SET state='ERASED', mime=NULL, sha256=NULL, "
                   "byte_length=NULL WHERE moment_id = ANY(%s::text[])", (sorted(moment_ids),))
 

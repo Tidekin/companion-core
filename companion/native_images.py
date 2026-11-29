@@ -86,8 +86,8 @@ def _path(store, event_id, slot, extension):
     return directory(store) / f"{event_id}.{slot}.{extension}"
 
 
-def save_preview(store, event_id, slot, data):
-    """A metadata-free re-encode for history display; the original is never kept here."""
+def encode_preview(data):
+    """Prepare the history thumbnail before acquiring the event's write lock."""
     from PIL import Image, ImageOps
 
     with Image.open(io.BytesIO(data)) as source:
@@ -102,15 +102,23 @@ def save_preview(store, event_id, slot, data):
             image.save(out, "PNG", optimize=True)
         else:
             image.save(out, "JPEG", quality=85, optimize=True)
+    return ("png" if alpha else "jpg"), out.getvalue()
+
+
+def save_preview(store, event_id, slot, preview):
+    extension, data = preview
     root = directory(store)
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    target = _path(store, event_id, slot, "png" if alpha else "jpg")
+    target = _path(store, event_id, slot, extension)
     temporary = target.with_suffix(target.suffix + ".tmp")
-    with open(temporary, "wb") as handle:
-        handle.write(out.getvalue())
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, target)
+    try:
+        with open(temporary, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, target)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def read_preview(store, event_id, slot):
@@ -127,11 +135,8 @@ def erase(store, event_ids):
         if not re.fullmatch(r"evt_[a-f0-9]{64}", event_id):
             continue
         for slot in range(MAX_IMAGES):
-            for extension in ("jpg", "png"):
-                try:
-                    _path(store, event_id, slot, extension).unlink()
-                except FileNotFoundError:
-                    pass
+            for extension in ("jpg", "png", "jpg.tmp", "png.tmp"):
+                _path(store, event_id, slot, extension).unlink(missing_ok=True)
 
 
 def image_rich(text, image_sha256):

@@ -2,7 +2,7 @@
 
 import json
 from contextlib import asynccontextmanager
-from datetime import timedelta
+from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo
 
 import httpx
@@ -16,6 +16,18 @@ from companion.owner_authority_protocol import AuthorityStop
 from tests.conftest import run
 from tests.native_continuous_support import frame, host
 from tests.support.diary import DiaryModel
+from tests.support.paid_model import approved_live
+
+
+def test_native_test_approval_covers_the_next_daily_retry_across_new_year(core, tmp_path):
+    from companion import paid_budget
+
+    core.clock.now = datetime.fromisoformat("2027-12-31T17:00:00+08:00")
+    approval = approved_live(core, tmp_path)
+    retry = core.clock.now + timedelta(days=2)
+    assert paid_budget.active(approval, retry) and paid_budget.rates_valid(approval, retry)
+    assert not paid_budget.active(approval, approval.expires_at)
+    assert not paid_budget.rates_valid(approval, approval.rates_valid_until)
 
 
 @asynccontextmanager
@@ -164,9 +176,9 @@ def test_diary_admission_refusal_defers_without_losing_attempts_or_replaying_unk
                     worker.diary.schedule_day(day)
                     worked = await worker.diary.generate_once("after-recovery")
                     assert worked is (recovery != "stop")
-                    row = worker.store.one("SELECT state,attempts FROM diary_runs")
+                    row = worker.store.one("SELECT state,attempts,last_error_code FROM diary_runs")
                     if recovery in {"settled", "day_reset", "unknown"}:
-                        assert row["state"] == "COMMITTED"
+                        assert row["state"] == "COMMITTED", row["last_error_code"]
                         assert row["attempts"] == core.settings.diary_max_attempts + 1
                         assert len(draft_model.calls) == 1
                     else:

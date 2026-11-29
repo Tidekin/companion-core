@@ -59,11 +59,17 @@ def test_native_recent_turns_precede_fifteen_hot_sources(
 
             recent = []
             async with worker_for(core, provider) as worker:
+                async def run_chat(job_id):
+                    assert await worker.run_once("recent-history", job_id=job_id)
+                    job = core.store.one("SELECT state,last_error_code FROM jobs WHERE job_id=%s",
+                                         (job_id,))
+                    assert job["state"] == "SUCCEEDED", job
+
                 for number in range(1, turns + 1):
                     source = await entry.admit(100 + number,
                         "u" * padding + f"recent ordinary turn {number}")
                     job_id = entry.accepted[source["event_id"]]["job_id"]
-                    assert await worker.run_once("recent-history", job_id=job_id)
+                    await run_chat(job_id)
                     assert (await entry.send(entry.client, entry.protocol))["worked"]
                     sent = core.store.one('SELECT sent_at FROM outbox WHERE origin_event_id=%s',
                                            (source["event_id"],))
@@ -88,7 +94,7 @@ def test_native_recent_turns_precede_fifteen_hot_sources(
                 if independent:
                     job_id, wire = await sdk_step(core, tmp_path, current["event_id"], 999)
                 else:
-                    assert await worker.run_once("recent-history-current", job_id=job["job_id"])
+                    await run_chat(job["job_id"])
                     job_id, wire = job["job_id"], calls[-1]
                 row = core.store.one((
                     'SELECT snapshots_json FROM agent_conversations WHERE '

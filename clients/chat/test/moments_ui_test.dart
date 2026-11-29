@@ -179,6 +179,31 @@ void main() {
     },
   );
 
+  testWidgets('older comments prepend while the newest comments stay visible', (
+    tester,
+  ) async {
+    final (container, backend) = setUp();
+    final id = backend.feed.single.id;
+    backend.threads[id] = List.generate(
+      61,
+      (i) => MomentComment(author: 'owner', text: '评论 [$i]'),
+    );
+    await tester.pumpWidget(host(container, MomentsPanel(bot: bot)));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(ValueKey('moment_comments_$id')));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('评论 [0]'), findsNothing);
+    expect(find.textContaining('评论 [60]'), findsOneWidget);
+    final older = find.text('查看更早的评论');
+    await tester.ensureVisible(older);
+    await tester.tap(older);
+    await tester.pumpAndSettle();
+    expect(find.textContaining('评论 [0]'), findsOneWidget);
+    expect(find.textContaining('评论 [60]'), findsOneWidget);
+    expect(older, findsNothing);
+    await close(tester, container);
+  });
+
   testWidgets('the owner posts and comments; both stay under the moments', (
     tester,
   ) async {

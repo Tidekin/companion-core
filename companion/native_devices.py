@@ -53,10 +53,12 @@ def active(store, device_id, view):
     return row if _scope(row, view) and row['state'] == 'ACTIVE' else None
 
 
-def current_identity(store, device_id, view):
+def current_identity(store, device_id, view, *, session=None):
     row = active(store, device_id, view)
     if not row:
         raise CoreError('NATIVE_DEVICE_APPROVAL_REQUIRED', 403)
+    if session is not None:
+        _require_session(store, session, row)
     return CaptureIdentity.model_validate_json(row['identity_json'])
 
 
@@ -87,6 +89,15 @@ def _registered(row, view):
             'authority': view.authority.as_dict()}
 
 
+def _require_session(store, session, row):
+    """An old login cannot inherit a later enrollment of the same device key."""
+    if row["version"] > 1 and store.one(
+        "SELECT 1 FROM native_device_revisions WHERE device_id=%s AND state='REVOKED' "
+        "AND created_at>=%s LIMIT 1", (row["device_id"], session["created_at"]),
+    ):
+        raise CoreError("NATIVE_DEVICE_RELOGIN_REQUIRED", 403)
+
+
 def preview(context, public_key):
     from companion import owner_authority
 
@@ -94,6 +105,7 @@ def preview(context, public_key):
     view = owner_authority.current(context.store, context.settings, context.clock, purpose='chat')
     row = _row(context.store, device_id)
     if _scope(row, view) and row['state'] == 'ACTIVE':
+        _require_session(context.store, context.session, row)
         return _registered(row, view)
     if row and context.session['created_at'] <= row['created_at']:
         raise CoreError('NATIVE_DEVICE_RELOGIN_REQUIRED', 403)
