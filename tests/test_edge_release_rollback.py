@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from scripts import edge_release as edge
-from tests.test_rolling_worker_release import NEW, OLD, row
+from tests.support.release import NEW, OLD, row
 
 
 @pytest.mark.parametrize("bad_rollback", [False, True])

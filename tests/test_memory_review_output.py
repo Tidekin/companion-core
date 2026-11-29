@@ -1,11 +1,12 @@
 """Native SDK memory tools retain source proofs and original paid responsibilities."""
 
+import itertools
 import json
 
 import httpx
 import pytest
 
-from companion import owner_authority
+from companion import owner_authority, retrieval_work
 from companion.core import Core
 from companion.model import REVIEW_RULES, ModelClient
 from companion.store import encode
@@ -16,6 +17,13 @@ from tests.support.memory_review_output import assert_settled_calls
 from tests.support.owner_memory import environment
 
 FACT = "我用🤔表示在考虑青禾项目的蓝色配色"
+
+
+@pytest.fixture(autouse=True)
+def stable_retrieval_cost(monkeypatch):
+    # Exercise the SDK with known retrieval coverage. Native SQL and its timeout still run.
+    ticks = itertools.count(step=0.005)
+    monkeypatch.setattr(retrieval_work, "monotonic", lambda: next(ticks))
 
 
 def tool_response(arguments='{"query":"*"}', *, usage=True):
@@ -135,12 +143,7 @@ def test_emoji_memory_candidates_are_evaluated_in_the_same_sdk_conversation(
             messages = json.loads(request.content)["messages"]
             calls.append(messages)
             if len(calls) == 1:
-                assert messages[-1]["content"] == "🤔"
                 return tool_response()
-            result = json.loads(tool_result(messages))
-            assert result["state"] == ("NO_RECORD" if selection is None else "FOUND")
-            assert [fact["content"] for fact in result["facts"]] == (
-                [] if selection is None else [FACT])
             return httpx.Response(200, json=answer(reply))
 
         async with environment(core, tmp_path) as (admit, _, reference):
@@ -153,9 +156,14 @@ def test_emoji_memory_candidates_are_evaluated_in_the_same_sdk_conversation(
                     before = core.store.rows("SELECT * FROM memories")
                     source, accepted = await admit(2, "🤔")
                     assert await worker.run_once("native-memory-relevance")
-                    assert core.store.one("SELECT state FROM jobs WHERE job_id=%s",
-                        (accepted["job_id"],)) == {"state": "SUCCEEDED"}
+                    assert core.store.one("SELECT state,last_error_code FROM jobs WHERE job_id=%s",
+                        (accepted["job_id"],)) == {"state": "SUCCEEDED", "last_error_code": None}
                     assert len(calls) == 2
+                    assert calls[0][-1]["content"] == "🤔"
+                    result = json.loads(tool_result(calls[1]))
+                    assert result["state"] == ("NO_RECORD" if selection is None else "FOUND")
+                    assert [fact["content"] for fact in result["facts"]] == (
+                        [] if selection is None else [FACT])
                     assert_settled_calls(core, 2)
                     assert core.store.rows("SELECT * FROM memories") == before
                     assert json.loads(core.store.one(
