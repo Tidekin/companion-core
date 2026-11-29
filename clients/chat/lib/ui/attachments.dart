@@ -2,8 +2,10 @@ import 'dart:typed_data';
 
 import 'package:file_selector/file_selector.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../chat/models.dart';
+import 'providers.dart';
 import 'stickers.dart';
 import 'theme.dart';
 
@@ -118,6 +120,33 @@ class AttachmentStrip extends StatelessWidget {
       ],
     ),
   );
+}
+
+// Keep previews only while a bubble for this immutable request is visible.
+final _queuedImages = FutureProvider.autoDispose
+    .family<List<Uint8List>, (String, String)>((ref, key) async {
+      final packet = await ref
+          .watch(repositoryProvider)
+          .queuedPacket(key.$1, key.$2);
+      return packet?.images ?? const [];
+    });
+
+class QueuedImages extends ConsumerWidget {
+  const QueuedImages({super.key, required this.botId, required this.requestId});
+  final String botId;
+  final String requestId;
+
+  @override
+  Widget build(BuildContext context, WidgetRef ref) => ref
+      .watch(_queuedImages((botId, requestId)))
+      .when(
+        data: (images) => MessageImages.local(images: images),
+        loading: () => const SizedBox.square(
+          dimension: 18,
+          child: CircularProgressIndicator(),
+        ),
+        error: (_, _) => const _Broken(size: 56),
+      );
 }
 
 /// Images inside a message bubble; tap one to see it larger.

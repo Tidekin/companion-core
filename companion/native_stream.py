@@ -154,17 +154,20 @@ def interrupt(core, job):
 
 def project(context, event_id, *, redacted=False):
     row = context.store.one(
-        "SELECT c.preview_json,c.preview_version,j.job_id FROM agent_conversations c "
+        "SELECT c.preview_json,c.preview_version,j.job_id,j.state FROM agent_conversations c "
         "JOIN jobs j USING(job_id) WHERE j.event_id=%s AND j.kind='chat'", (event_id,))
+    return project_preview(context, row, redacted=redacted)
+
+
+def project_preview(context, row, *, redacted):
     if not row or not row["preview_version"]:
         return None
     result = {"version": row["preview_version"], "state": "WITHDRAWN", "text": ""}
     if redacted:
         return result
-    job = owner_delivery._job(context.store, row["job_id"])
-    if job["state"] == "SUCCEEDED":
+    if row["state"] == "SUCCEEDED":
         return {**result, "state": "COMPLETE"}
-    if not row["preview_json"] or job["state"] == "CANCELLED":
+    if not row["preview_json"] or row["state"] == "CANCELLED":
         return result
     try:
         value = json.loads(row["preview_json"])
@@ -172,6 +175,7 @@ def project(context, event_id, *, redacted=False):
                 or len(value["text"]) > 32000
                 or value.get("privacy_epoch") != epoch(context.store)):
             return result
+        job = owner_delivery._job(context.store, row["job_id"])
         running = job["state"] == "RUNNING"
         if running and value.get("lease_token") != job["lease_token"]:
             return result

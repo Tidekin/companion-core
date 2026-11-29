@@ -324,6 +324,7 @@ class DemoBackend implements ChatBackend {
 
   /// Attached image bytes by "event/slot", standing in for Core's previews.
   final demoImages = <String, Uint8List>{};
+  final _acceptedMoments = <String>{};
 
   @override
   Future<Uint8List> momentImage(String momentId, int slot) async =>
@@ -340,6 +341,7 @@ class DemoBackend implements ChatBackend {
     final id = 'event_${message.requestId}';
     final moment = message.packet['moment'] as Map<String, dynamic>?;
     if (moment != null) {
+      if (!_acceptedMoments.add(id)) return id;
       // Moment posts and comments stay under their moment, never in the chat.
       if (moment['kind'] == 'post') {
         feed.insert(
@@ -359,6 +361,10 @@ class DemoBackend implements ChatBackend {
             .add(MomentComment(author: 'owner', text: message.text, id: id));
       }
       momentChanges.add(null);
+      if (loseNextAcknowledgement) {
+        loseNextAcknowledgement = false;
+        throw const BackendError('CONNECTION_UNAVAILABLE');
+      }
       return id;
     }
     final rename = RegExp(r'^改名[:：]\s*(.+)$').firstMatch(message.text.trim());

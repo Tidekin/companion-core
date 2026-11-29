@@ -1007,9 +1007,10 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
     final pending = state.pending
         .where(
           (p) =>
-              p.error != null ||
-              p.eventId == null ||
-              !known.contains(p.eventId),
+              p.momentTarget == null &&
+              (p.error != null ||
+                  p.eventId == null ||
+                  !known.contains(p.eventId)),
         )
         .toList();
     // The first render establishes what was already there; only later arrivals
@@ -1219,9 +1220,12 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                         Bubble(
                           text: message.text,
                           owner: true,
-                          header: message.images.isEmpty
+                          header: message.imageCount == 0
                               ? null
-                              : MessageImages.local(images: message.images),
+                              : QueuedImages(
+                                  botId: widget.bot.id,
+                                  requestId: message.requestId,
+                                ),
                         ),
                         _Meta(
                           failed

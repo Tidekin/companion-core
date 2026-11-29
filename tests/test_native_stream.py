@@ -6,6 +6,7 @@ import ssl
 import time
 from contextlib import closing
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import httpx
 import pytest
@@ -146,7 +147,12 @@ def test_idle_subscription_skips_unchanged_history(client, core, tmp_path, monke
     captured(core, tmp_path)
     key = Ed25519PrivateKey.generate()
     headers, authority = enroll(client, key)
-    client.post('/v1/console/chat/messages', headers=headers, json=packet(core, key, authority))
+    ids = []
+    for i in range(3):
+        response = client.post('/v1/console/chat/messages', headers=headers,
+                               json=packet(core, key, authority, text=f"原始输入 {i}"))
+        assert response.status_code == 202, response.text
+        ids.append(response.json()["event_id"])
     context = SimpleNamespace(store=core.store, settings=core.settings, clock=core.clock,
         session={'native_device_id': device_identity(key.public_key().public_bytes_raw().hex())[0]})
     seen = []
@@ -155,11 +161,25 @@ def test_idle_subscription_skips_unchanged_history(client, core, tmp_path, monke
         seen.append(1)
         return original(*args, **kwargs)
     monkeypatch.setattr(native_chat, '_turn', project)
+    rows = Mock(wraps=core.store.rows)
+    one = Mock(wraps=core.store.one)
+    monkeypatch.setattr(core.store, "rows", rows)
+    monkeypatch.setattr(core.store, "one", one)
+    def reply_queries():
+        return [call for call in rows.call_args_list if "FROM outbox WHERE" in call.args[0]]
     with core.store.read_snapshot():
         first, signatures = native_chat.changes(context, {})
+    assert [item["event_id"] for item in first] == ids
+    assert len(reply_queries()) == 1
     with core.store.read_snapshot():
         idle, _ = native_chat.changes(context, signatures)
-    assert len(first) == len(seen) == 1 and idle == []
+    assert len(seen) == 3 and not idle and len(reply_queries()) == 1
+    with core.store.read_snapshot():
+        page = native_chat.history(context, limit=2)
+    assert [item["event_id"] for item in page["items"]] == ids[-2:]
+    assert page["next_before"] == first[1]["sequence"]
+    assert len(reply_queries()) == 2
+    assert all("SELECT c.preview_json" not in call.args[0] for call in one.call_args_list)
 
 
 def test_feed_signature_reuses_only_an_unchanged_database_snapshot(core, monkeypatch):

@@ -710,6 +710,28 @@ class $QueueRowsTable extends QueueRows
     ),
     defaultValue: const Constant(false),
   );
+  static const VerificationMeta _summaryMeta = const VerificationMeta(
+    'summary',
+  );
+  @override
+  late final GeneratedColumn<Uint8List> summary = GeneratedColumn<Uint8List>(
+    'summary',
+    aliasedName,
+    true,
+    type: DriftSqlType.blob,
+    requiredDuringInsert: false,
+  );
+  static const VerificationMeta _momentTargetMeta = const VerificationMeta(
+    'momentTarget',
+  );
+  @override
+  late final GeneratedColumn<String> momentTarget = GeneratedColumn<String>(
+    'moment_target',
+    aliasedName,
+    true,
+    type: DriftSqlType.string,
+    requiredDuringInsert: false,
+  );
   static const VerificationMeta _errorMeta = const VerificationMeta('error');
   @override
   late final GeneratedColumn<String> error = GeneratedColumn<String>(
@@ -737,6 +759,8 @@ class $QueueRowsTable extends QueueRows
     eventId,
     payload,
     admitted,
+    summary,
+    momentTarget,
     error,
     ordinal,
   ];
@@ -788,6 +812,21 @@ class $QueueRowsTable extends QueueRows
         admitted.isAcceptableOrUnknown(data['admitted']!, _admittedMeta),
       );
     }
+    if (data.containsKey('summary')) {
+      context.handle(
+        _summaryMeta,
+        summary.isAcceptableOrUnknown(data['summary']!, _summaryMeta),
+      );
+    }
+    if (data.containsKey('moment_target')) {
+      context.handle(
+        _momentTargetMeta,
+        momentTarget.isAcceptableOrUnknown(
+          data['moment_target']!,
+          _momentTargetMeta,
+        ),
+      );
+    }
     if (data.containsKey('error')) {
       context.handle(
         _errorMeta,
@@ -831,6 +870,14 @@ class $QueueRowsTable extends QueueRows
         DriftSqlType.bool,
         data['${effectivePrefix}admitted'],
       )!,
+      summary: attachedDatabase.typeMapping.read(
+        DriftSqlType.blob,
+        data['${effectivePrefix}summary'],
+      ),
+      momentTarget: attachedDatabase.typeMapping.read(
+        DriftSqlType.string,
+        data['${effectivePrefix}moment_target'],
+      ),
       error: attachedDatabase.typeMapping.read(
         DriftSqlType.string,
         data['${effectivePrefix}error'],
@@ -854,6 +901,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
   final String? eventId;
   final Uint8List payload;
   final bool admitted;
+  final Uint8List? summary;
+  final String? momentTarget;
   final String? error;
   final int ordinal;
   const QueueRow({
@@ -862,6 +911,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
     this.eventId,
     required this.payload,
     required this.admitted,
+    this.summary,
+    this.momentTarget,
     this.error,
     required this.ordinal,
   });
@@ -875,6 +926,12 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
     }
     map['payload'] = Variable<Uint8List>(payload);
     map['admitted'] = Variable<bool>(admitted);
+    if (!nullToAbsent || summary != null) {
+      map['summary'] = Variable<Uint8List>(summary);
+    }
+    if (!nullToAbsent || momentTarget != null) {
+      map['moment_target'] = Variable<String>(momentTarget);
+    }
     if (!nullToAbsent || error != null) {
       map['error'] = Variable<String>(error);
     }
@@ -891,6 +948,12 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
           : Value(eventId),
       payload: Value(payload),
       admitted: Value(admitted),
+      summary: summary == null && nullToAbsent
+          ? const Value.absent()
+          : Value(summary),
+      momentTarget: momentTarget == null && nullToAbsent
+          ? const Value.absent()
+          : Value(momentTarget),
       error: error == null && nullToAbsent
           ? const Value.absent()
           : Value(error),
@@ -909,6 +972,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
       eventId: serializer.fromJson<String?>(json['eventId']),
       payload: serializer.fromJson<Uint8List>(json['payload']),
       admitted: serializer.fromJson<bool>(json['admitted']),
+      summary: serializer.fromJson<Uint8List?>(json['summary']),
+      momentTarget: serializer.fromJson<String?>(json['momentTarget']),
       error: serializer.fromJson<String?>(json['error']),
       ordinal: serializer.fromJson<int>(json['ordinal']),
     );
@@ -922,6 +987,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
       'eventId': serializer.toJson<String?>(eventId),
       'payload': serializer.toJson<Uint8List>(payload),
       'admitted': serializer.toJson<bool>(admitted),
+      'summary': serializer.toJson<Uint8List?>(summary),
+      'momentTarget': serializer.toJson<String?>(momentTarget),
       'error': serializer.toJson<String?>(error),
       'ordinal': serializer.toJson<int>(ordinal),
     };
@@ -933,6 +1000,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
     Value<String?> eventId = const Value.absent(),
     Uint8List? payload,
     bool? admitted,
+    Value<Uint8List?> summary = const Value.absent(),
+    Value<String?> momentTarget = const Value.absent(),
     Value<String?> error = const Value.absent(),
     int? ordinal,
   }) => QueueRow(
@@ -941,6 +1010,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
     eventId: eventId.present ? eventId.value : this.eventId,
     payload: payload ?? this.payload,
     admitted: admitted ?? this.admitted,
+    summary: summary.present ? summary.value : this.summary,
+    momentTarget: momentTarget.present ? momentTarget.value : this.momentTarget,
     error: error.present ? error.value : this.error,
     ordinal: ordinal ?? this.ordinal,
   );
@@ -951,6 +1022,10 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
       eventId: data.eventId.present ? data.eventId.value : this.eventId,
       payload: data.payload.present ? data.payload.value : this.payload,
       admitted: data.admitted.present ? data.admitted.value : this.admitted,
+      summary: data.summary.present ? data.summary.value : this.summary,
+      momentTarget: data.momentTarget.present
+          ? data.momentTarget.value
+          : this.momentTarget,
       error: data.error.present ? data.error.value : this.error,
       ordinal: data.ordinal.present ? data.ordinal.value : this.ordinal,
     );
@@ -964,6 +1039,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
           ..write('eventId: $eventId, ')
           ..write('payload: $payload, ')
           ..write('admitted: $admitted, ')
+          ..write('summary: $summary, ')
+          ..write('momentTarget: $momentTarget, ')
           ..write('error: $error, ')
           ..write('ordinal: $ordinal')
           ..write(')'))
@@ -977,6 +1054,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
     eventId,
     $driftBlobEquality.hash(payload),
     admitted,
+    $driftBlobEquality.hash(summary),
+    momentTarget,
     error,
     ordinal,
   );
@@ -989,6 +1068,8 @@ class QueueRow extends DataClass implements Insertable<QueueRow> {
           other.eventId == this.eventId &&
           $driftBlobEquality.equals(other.payload, this.payload) &&
           other.admitted == this.admitted &&
+          $driftBlobEquality.equals(other.summary, this.summary) &&
+          other.momentTarget == this.momentTarget &&
           other.error == this.error &&
           other.ordinal == this.ordinal);
 }
@@ -999,6 +1080,8 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
   final Value<String?> eventId;
   final Value<Uint8List> payload;
   final Value<bool> admitted;
+  final Value<Uint8List?> summary;
+  final Value<String?> momentTarget;
   final Value<String?> error;
   final Value<int> ordinal;
   final Value<int> rowid;
@@ -1008,6 +1091,8 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
     this.eventId = const Value.absent(),
     this.payload = const Value.absent(),
     this.admitted = const Value.absent(),
+    this.summary = const Value.absent(),
+    this.momentTarget = const Value.absent(),
     this.error = const Value.absent(),
     this.ordinal = const Value.absent(),
     this.rowid = const Value.absent(),
@@ -1018,6 +1103,8 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
     this.eventId = const Value.absent(),
     required Uint8List payload,
     this.admitted = const Value.absent(),
+    this.summary = const Value.absent(),
+    this.momentTarget = const Value.absent(),
     this.error = const Value.absent(),
     required int ordinal,
     this.rowid = const Value.absent(),
@@ -1031,6 +1118,8 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
     Expression<String>? eventId,
     Expression<Uint8List>? payload,
     Expression<bool>? admitted,
+    Expression<Uint8List>? summary,
+    Expression<String>? momentTarget,
     Expression<String>? error,
     Expression<int>? ordinal,
     Expression<int>? rowid,
@@ -1041,6 +1130,8 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
       if (eventId != null) 'event_id': eventId,
       if (payload != null) 'payload': payload,
       if (admitted != null) 'admitted': admitted,
+      if (summary != null) 'summary': summary,
+      if (momentTarget != null) 'moment_target': momentTarget,
       if (error != null) 'error': error,
       if (ordinal != null) 'ordinal': ordinal,
       if (rowid != null) 'rowid': rowid,
@@ -1053,6 +1144,8 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
     Value<String?>? eventId,
     Value<Uint8List>? payload,
     Value<bool>? admitted,
+    Value<Uint8List?>? summary,
+    Value<String?>? momentTarget,
     Value<String?>? error,
     Value<int>? ordinal,
     Value<int>? rowid,
@@ -1063,6 +1156,8 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
       eventId: eventId ?? this.eventId,
       payload: payload ?? this.payload,
       admitted: admitted ?? this.admitted,
+      summary: summary ?? this.summary,
+      momentTarget: momentTarget ?? this.momentTarget,
       error: error ?? this.error,
       ordinal: ordinal ?? this.ordinal,
       rowid: rowid ?? this.rowid,
@@ -1087,6 +1182,12 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
     if (admitted.present) {
       map['admitted'] = Variable<bool>(admitted.value);
     }
+    if (summary.present) {
+      map['summary'] = Variable<Uint8List>(summary.value);
+    }
+    if (momentTarget.present) {
+      map['moment_target'] = Variable<String>(momentTarget.value);
+    }
     if (error.present) {
       map['error'] = Variable<String>(error.value);
     }
@@ -1107,6 +1208,8 @@ class QueueRowsCompanion extends UpdateCompanion<QueueRow> {
           ..write('eventId: $eventId, ')
           ..write('payload: $payload, ')
           ..write('admitted: $admitted, ')
+          ..write('summary: $summary, ')
+          ..write('momentTarget: $momentTarget, ')
           ..write('error: $error, ')
           ..write('ordinal: $ordinal, ')
           ..write('rowid: $rowid')
@@ -2521,6 +2624,8 @@ typedef $$QueueRowsTableCreateCompanionBuilder = QueueRowsCompanion Function({
   Value<String?> eventId,
   required Uint8List payload,
   Value<bool> admitted,
+  Value<Uint8List?> summary,
+  Value<String?> momentTarget,
   Value<String?> error,
   required int ordinal,
   Value<int> rowid,
@@ -2531,6 +2636,8 @@ typedef $$QueueRowsTableUpdateCompanionBuilder = QueueRowsCompanion Function({
   Value<String?> eventId,
   Value<Uint8List> payload,
   Value<bool> admitted,
+  Value<Uint8List?> summary,
+  Value<String?> momentTarget,
   Value<String?> error,
   Value<int> ordinal,
   Value<int> rowid,
@@ -2584,6 +2691,16 @@ class $$QueueRowsTableFilterComposer
 
   ColumnFilters<bool> get admitted => $composableBuilder(
     column: $table.admitted,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<Uint8List> get summary => $composableBuilder(
+    column: $table.summary,
+    builder: (column) => ColumnFilters(column),
+  );
+
+  ColumnFilters<String> get momentTarget => $composableBuilder(
+    column: $table.momentTarget,
     builder: (column) => ColumnFilters(column),
   );
 
@@ -2650,6 +2767,16 @@ class $$QueueRowsTableOrderingComposer
     builder: (column) => ColumnOrderings(column),
   );
 
+  ColumnOrderings<Uint8List> get summary => $composableBuilder(
+    column: $table.summary,
+    builder: (column) => ColumnOrderings(column),
+  );
+
+  ColumnOrderings<String> get momentTarget => $composableBuilder(
+    column: $table.momentTarget,
+    builder: (column) => ColumnOrderings(column),
+  );
+
   ColumnOrderings<String> get error => $composableBuilder(
     column: $table.error,
     builder: (column) => ColumnOrderings(column),
@@ -2704,6 +2831,14 @@ class $$QueueRowsTableAnnotationComposer
 
   GeneratedColumn<bool> get admitted =>
       $composableBuilder(column: $table.admitted, builder: (column) => column);
+
+  GeneratedColumn<Uint8List> get summary =>
+      $composableBuilder(column: $table.summary, builder: (column) => column);
+
+  GeneratedColumn<String> get momentTarget => $composableBuilder(
+    column: $table.momentTarget,
+    builder: (column) => column,
+  );
 
   GeneratedColumn<String> get error =>
       $composableBuilder(column: $table.error, builder: (column) => column);
@@ -2768,6 +2903,8 @@ class $$QueueRowsTableTableManager
                 Value<String?> eventId = const Value.absent(),
                 Value<Uint8List> payload = const Value.absent(),
                 Value<bool> admitted = const Value.absent(),
+                Value<Uint8List?> summary = const Value.absent(),
+                Value<String?> momentTarget = const Value.absent(),
                 Value<String?> error = const Value.absent(),
                 Value<int> ordinal = const Value.absent(),
                 Value<int> rowid = const Value.absent(),
@@ -2777,6 +2914,8 @@ class $$QueueRowsTableTableManager
                 eventId: eventId,
                 payload: payload,
                 admitted: admitted,
+                summary: summary,
+                momentTarget: momentTarget,
                 error: error,
                 ordinal: ordinal,
                 rowid: rowid,
@@ -2788,6 +2927,8 @@ class $$QueueRowsTableTableManager
                 Value<String?> eventId = const Value.absent(),
                 required Uint8List payload,
                 Value<bool> admitted = const Value.absent(),
+                Value<Uint8List?> summary = const Value.absent(),
+                Value<String?> momentTarget = const Value.absent(),
                 Value<String?> error = const Value.absent(),
                 required int ordinal,
                 Value<int> rowid = const Value.absent(),
@@ -2797,6 +2938,8 @@ class $$QueueRowsTableTableManager
                 eventId: eventId,
                 payload: payload,
                 admitted: admitted,
+                summary: summary,
+                momentTarget: momentTarget,
                 error: error,
                 ordinal: ordinal,
                 rowid: rowid,

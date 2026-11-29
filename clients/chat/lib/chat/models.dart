@@ -231,6 +231,17 @@ class ChatPreview {
   );
 }
 
+/// Lightweight display state. A moment target is "post" or the parent post's id.
+typedef QueuedMessage = ({
+  String requestId,
+  String text,
+  int imageCount,
+  String? eventId,
+  bool admitted,
+  String? error,
+  String? momentTarget,
+});
+
 class PendingMessage {
   const PendingMessage({
     required this.requestId,
@@ -246,6 +257,29 @@ class PendingMessage {
   final String? eventId;
   final bool admitted;
   final String? error;
+
+  QueuedMessage get summary {
+    final moment = packet['moment'] as Map?;
+    return (
+      requestId: requestId,
+      text: text,
+      imageCount: (packet['images'] as List?)?.length ?? 0,
+      eventId: eventId,
+      admitted: admitted,
+      error: error,
+      momentTarget: moment?['kind'] == 'post'
+          ? 'post'
+          : moment?['moment_id'] as String?,
+    );
+  }
+
+  List<OutgoingImage> get attachments => [
+    for (final item in (packet['images'] as List? ?? const []))
+      (
+        bytes: base64Decode(item['data_base64'] as String),
+        mimeType: item['mime_type'] as String,
+      ),
+  ];
 
   /// The attached image bytes, for showing the message before Core has it.
   List<Uint8List> get images => [
