@@ -36,11 +36,12 @@ def invariants(core):
             for table in ("outbox", "model_usage", "model_admissions", "cloud_cost_snapshots")}
 
 
-def launch(core, tmp_path, maintenance, label):
+def launch(core, tmp_path, maintenance, label, *, future_deadline=None):
     config, report = tmp_path / "worker-config.json", tmp_path / "worker-report.json"
     config.write_text(json.dumps({"settings": core.settings.model_dump(mode="python")
         | {"memory_enabled": False, "proactive_enabled": False}, "now": core.clock(),
-        "maintenance_seconds": maintenance, "report": str(report)},
+        "maintenance_seconds": maintenance, "future_deadline": future_deadline,
+        "report": str(report)},
         default=lambda value: value.get_secret_value() if isinstance(value, SecretStr)
         else str(value)), encoding="utf-8")
     # All fixture/config writes precede launch. Parent only waits/reads from this point.
@@ -130,13 +131,14 @@ def test_future_voice_deadline_is_bounded_by_next_real_maintenance_without_write
     core.store.execute('UPDATE voice_jobs SET deadline_at=%s,result_expires_at=%s,lease_until=%s',
                        (after(core.clock(), deadline),) * 3)
     before = invariants(core)
-    evidence = launch(core, tmp_path, maintenance, "future")
-    assert evidence["clock_origin"] == "first_native_scan"
+    evidence = launch(core, tmp_path, maintenance, "future", future_deadline=deadline)
+    assert evidence["clock_origin"] == "blocking_listen"
+    due = evidence["voice_deadline_at"]
     retired = next(row for row in evidence["scans"] if row["remaining"] == 0)
     assert evidence["scans"][0]["remaining"] == 2
     waits = [row for row in evidence["waits"] if row["reason"] == "maintenance"]
-    assert waits and any(row["entered"] < deadline < row["returned"] for row in waits)
-    assert deadline <= retired["ended"]
+    assert any(row["entered"] < due < row["returned"] for row in waits), evidence
+    assert due <= retired["ended"]
     scan_time = max(row["ended"] - row["started"] for row in evidence["scans"])
-    assert retired["ended"] - deadline <= maintenance + scan_time + 0.25
+    assert retired["ended"] - due <= maintenance + scan_time + 0.25
     assert_retired(core, running, before)

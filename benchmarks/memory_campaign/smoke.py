@@ -27,7 +27,7 @@ def main():
     assert bank != R.bank, "Smoke must not touch the round's own bank"
     out = R.root / "smoke"
     out.mkdir(exist_ok=False)
-    written = write_configs(R)
+    written = write_configs(R, R.cfg["arms"])
     toml = written["new"].read_text("utf-8")
     for leftover in written.values():
         leftover.unlink()

@@ -20,19 +20,20 @@ def main():
     args = json.loads(Path(sys.argv[1]).read_text(encoding="utf-8"))
     settings = Settings.model_validate(args["settings"])
     process_start, start = monotonic(), None
+    clock_start = None
+    future_deadline = args.get("future_deadline")
     anchor = datetime.fromisoformat(args["now"])
     report = {"pid": os.getpid(), "scans": [], "waits": [], "maintenance": [],
               "provider_calls": 0, "expiry_queries": 0, "watchers": 0, "closed_watchers": 0,
               "production_maintenance_seconds": worker_wakeup.MAINTENANCE_SECONDS,
               "test_maintenance_seconds": args["maintenance_seconds"], "complete": False,
-              "clock_origin": "first_native_scan"}
+              "clock_origin": "first_native_scan" if future_deadline is None else "blocking_listen"}
     worker_wakeup.MAINTENANCE_SECONDS = args["maintenance_seconds"]
     SemanticIndex.warmup = lambda self: None
     native_init, native_scan = Core.__init__, Core.run_once
 
     def clock():
-        # Initialization/subscription cannot consume the future deadline fixture.
-        elapsed = 0 if start is None else monotonic() - start
+        elapsed = 0 if clock_start is None else monotonic() - clock_start
         return (anchor + timedelta(seconds=elapsed)).isoformat()
 
     def initialize(self, config, model, *a, **kw):
@@ -48,9 +49,11 @@ def main():
         self.store.rows = observed
 
     async def scan(self, *a, **kw):
-        nonlocal start
+        nonlocal start, clock_start
         if start is None:
             start = monotonic()
+            if future_deadline is None:
+                clock_start = start
             report["startup_seconds"] = start - process_start
         before = self.store.one("SELECT COUNT(*) n FROM voice_jobs WHERE content_retired=0")["n"]
         began = monotonic() - start
@@ -74,6 +77,17 @@ def main():
     worker_wakeup.Maintenance.completed = completed
     native_enter, native_exit = worker_wakeup.Wakeup.__enter__, worker_wakeup.Wakeup.__exit__
     native_wait = worker_wakeup.Wakeup.wait
+    native_receive = worker_wakeup.Wakeup._receive
+
+    def receive(self, timeout):
+        nonlocal clock_start
+        if future_deadline is not None and clock_start is None and timeout > 0:
+            # Place the seeded wall deadline inside the first blocking LISTEN call.
+            # Bootstrap, initial maintenance and queue scans can take arbitrarily long.
+            due = monotonic() + min(future_deadline, timeout / 2)
+            clock_start = due - future_deadline
+            report["voice_deadline_at"] = due - start
+        return native_receive(self, timeout)
 
     def enter(self):
         result = native_enter(self)
@@ -97,6 +111,7 @@ def main():
 
     worker_wakeup.Wakeup.__enter__, worker_wakeup.Wakeup.__exit__ = enter, close
     worker_wakeup.Wakeup.wait = wait
+    worker_wakeup.Wakeup._receive = receive
     native_client = httpx.AsyncClient
 
     def provider(_request):
