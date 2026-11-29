@@ -122,12 +122,21 @@ def test_backfill_waits_behind_held_frames_and_reports_coverage(core, tmp_path):
                 protocol = OneBotClient(entry.config, entry.protocol)
                 report = await backfill(entry.runtime, entry.client, protocol, asyncio.Event())
                 assert report["added"] == 0 and report["coverage"] == "FULL"
-                assert report["skipped"] == {"BEHIND_HELD_INPUTS": 1,
-                                             "OLDER_THAN_CAPTURE_BOUND": 1}
+                assert report["held"] == 1
+                assert report["skipped"] == {"OLDER_THAN_CAPTURE_BOUND": 1}
                 assert report["notices_recoverable"] is False
+                repeated = await backfill(entry.runtime, entry.client, protocol, asyncio.Event())
+                assert repeated["held"] == 0 and repeated["skipped"]["ALREADY_HELD"] == 1
+                core.clock.now += timedelta(seconds=40)
                 await promote_all(entry)
-                report = await backfill(entry.runtime, entry.client, protocol, asyncio.Event())
-                assert report["added"] == 1
+                captures = [json.loads(row[0]) for row in entry.db.execute(
+                    "SELECT capture_json FROM window_inputs ORDER BY rowid")]
+                assert [row["kind"] for row in captures] == [
+                    "authenticated_onebot_ws", "onebot_history_backfill"]
+                assert results(entry) == [("PROMOTED", None)] * 2
+                assert await entry.runtime.flush_one(entry.client)
+                assert await entry.runtime.flush_one(entry.client)
+                entry.runtime.verify()
         finally:
             onebot.HISTORY.clear()
 

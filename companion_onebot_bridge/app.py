@@ -334,13 +334,12 @@ async def run(config):
                 raise ValueError("ONEBOT_NOT_READY")
 
             # Register scheduled import job
-            schedule_import_job(
+            scheduled_backfill = schedule_import_job(
                 runtime=runtime,
                 core=core,
                 onebot=onebot,
                 wake=wake,
                 enabled=config.scheduled_meme_import_enabled,
-                loop=asyncio.get_running_loop(),
             )
 
             async with asyncio.TaskGroup() as group:
@@ -354,7 +353,7 @@ async def run(config):
                     group.create_task(transfer_media(media, stop)),
                     group.create_task(observe_profile(profile, stop, memes)),
                     group.create_task(discover_memes(memes, stop, profile)),
-                    group.create_task(run_scheduler_loop(stop)),
+                    group.create_task(run_scheduler_loop(stop, scheduled_backfill)),
                 ]
                 await stop.wait()
                 clean = await drain(tasks)
