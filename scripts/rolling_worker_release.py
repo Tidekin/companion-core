@@ -91,13 +91,13 @@ def lock_paths(state_directory, service):
     return [Path(state_directory) / f"{kind}.lock" for kind in LOCK_KINDS[service]]
 
 
-def lock_holders(path, locks_text):
+def lock_holders(path, locks_text, *, exclusive=False):
     """PIDs holding a FLOCK on `path`, read from /proc/locks."""
     info = path.stat()
     holders = []
     for line in locks_text.splitlines():
         parts = line.split()
-        if len(parts) < 6 or parts[1] != "FLOCK":
+        if len(parts) < 6 or parts[1] != "FLOCK" or (exclusive and parts[3] != "WRITE"):
             continue
         major, minor, inode = parts[5].split(":")
         if (int(inode) == info.st_ino and int(major, 16) == os.major(info.st_dev)
@@ -147,56 +147,77 @@ def write_override(path, images):
                                indent=2) + "\n", encoding="utf-8")
 
 
+def owns_worker_locks(row, state_directory, service):
+    # Compose uses tini. The worker holding the FLOCK is a child, not necessarily State.Pid.
+    processes = docker("top", row["Id"], "-eo", "pid", check=False, timeout=10)
+    if processes.returncode:
+        return False
+    pids = {int(line.strip()) for line in processes.stdout.splitlines() if line.strip().isdigit()}
+    locks = Path("/proc/locks").read_text()
+    try:
+        return all(pids.intersection(lock_holders(path, locks, exclusive=True))
+                   for path in lock_paths(state_directory, service))
+    except FileNotFoundError:
+        return False
+
+
 def wait_started(project, service, image, state_directory, old):
     deadline = time.monotonic() + START_SECONDS
     while time.monotonic() < deadline:
         row = inspect(project).get(service)
-        locks = Path("/proc/locks").read_text()
         if (row and row["Image"] == image and row["State"]["Running"]
-                and row["Id"] != old["Id"]
-                and all(lock_holders(path, locks)
-                        for path in lock_paths(state_directory, service))):
+                and row["Id"] != old["Id"] and owns_worker_locks(row, state_directory, service)):
             break
         time.sleep(1)
     else:
         raise RuntimeError(f"{service} did not start and take its locks in {START_SECONDS}s")
+    started_id = row["Id"]
+    started_at = row["State"]["StartedAt"]
     time.sleep(STEADY_SECONDS)
     row = inspect(project)[service]
-    if not row["State"]["Running"] or row["RestartCount"]:
+    if (row["Id"] != started_id or row["Image"] != image or not row["State"]["Running"]
+            or row["State"]["StartedAt"] != started_at or row["RestartCount"]
+            or not owns_worker_locks(row, state_directory, service)):
         raise RuntimeError(f"{service} did not stay up")
     if effective(row) != effective(old):
         raise RuntimeError(f"{service} configuration changed beyond the image")
     return row
 
 
-def roll(project, service, image, state_directory, override, images, receipt):
+def stop_worker(api, service, row, state_directory, step, before):
+    step.update(authority=before["authority"], unknown_before=before["unknown"],
+                jobs_before=before["jobs"], deliveries_before=before["deliveries"],
+                stop_started=datetime.now(UTC).isoformat())
+    docker("stop", "--time", str(GRACE_SECONDS), row["Id"], timeout=GRACE_SECONDS + 60)
+    stopped = json.loads(docker("inspect", row["Id"]).stdout)[0]["State"]
+    step.update(exit_code=stopped["ExitCode"], stopped_at=stopped["FinishedAt"])
+    locks = Path("/proc/locks").read_text()
+    after = ledger(api)
+    step.update(unknown_after_stop=after["unknown"], jobs_after_stop=after["jobs"],
+                deliveries_after_stop=after["deliveries"])
+    if after["unknown"] != before["unknown"]:
+        step.setdefault("warnings", []).append("MODEL_COST_UNKNOWN_CHANGED")
+    if stopped["Running"] or stopped["ExitCode"] != 0:
+        raise RuntimeError(f"{service} did not stop cleanly (exit {stopped['ExitCode']})")
+    if any(lock_holders(path, locks) for path in lock_paths(state_directory, service)):
+        raise RuntimeError(f"{service} still holds a worker lock after stopping")
+
+
+def roll(project, service, image, state_directory, override, images, receipt, *, expected=None):
     rows = inspect(project)
     old = rows[service]
+    if expected is not None and old["Id"] != expected["Id"]:
+        raise RuntimeError(f"{service} changed since the release began")
+    if not old["State"]["Running"]:
+        raise RuntimeError(f"{service} was not running before the release")
     before = ledger(rows["companion-api"])
     if not before["authority"] or before["authority"][1] != "ACTIVE":
         raise RuntimeError("OwnerAuthority is not ACTIVE; use the STOP procedure")
     labels = old["Config"].get("Labels") or {}
     step = {"service": service, "old_container": old["Id"], "old_image": old["Image"],
-            # Compose labels; an image-only override does not rewrite them.
-            "deployment_revision": {key: labels[key] for key in REVISION_LABELS
-                                    if key in labels},
-            "authority": before["authority"], "unknown_before": before["unknown"],
-            "jobs_before": before["jobs"], "deliveries_before": before["deliveries"],
-            "stop_started": datetime.now(UTC).isoformat()}
+            "deployment_revision": {key: labels[key] for key in REVISION_LABELS if key in labels}}
     receipt["steps"].append(step)
-    docker("stop", "--time", str(GRACE_SECONDS), old["Id"], timeout=GRACE_SECONDS + 60)
-    stopped = json.loads(docker("inspect", old["Id"]).stdout)[0]["State"]
-    locks = Path("/proc/locks").read_text()
-    after = ledger(rows["companion-api"])
-    step.update(exit_code=stopped["ExitCode"], stopped_at=stopped["FinishedAt"],
-                unknown_after_stop=after["unknown"], jobs_after_stop=after["jobs"],
-                deliveries_after_stop=after["deliveries"])
-    if stopped["Running"] or stopped["ExitCode"] != 0:
-        raise RuntimeError(f"{service} did not stop cleanly (exit {stopped['ExitCode']})")
-    if any(lock_holders(path, locks) for path in lock_paths(state_directory, service)):
-        raise RuntimeError(f"{service} still holds a worker lock after stopping")
-    if after["unknown"] != before["unknown"]:
-        step.setdefault("warnings", []).append("MODEL_COST_UNKNOWN_CHANGED")
+    stop_worker(rows["companion-api"], service, old, state_directory, step, before)
     images[service] = image
     write_override(override, images)
     docker(*compose(old, override), "up", "-d", "--no-deps", "--no-build", "--pull", "never",
@@ -206,12 +227,37 @@ def roll(project, service, image, state_directory, override, images, receipt):
                 ready_at=datetime.now(UTC).isoformat(), result="ROLLED")
 
 
-def restore(project, service, row, override, images):
-    """Start the service again on its previous image after a failed step."""
-    images.pop(service, None)
+def restore(project, service, row, state_directory, override, images, step):
+    """Stop the failed candidate and verify recovery against the original container."""
+    rows = inspect(project)
+    current = rows.get(service)
+    if current and current["Id"] == row["Id"] and current["State"]["Running"]:
+        step["rollback"] = "ORIGINAL_RUNNING"
+        return
+    if current and current["Id"] != row["Id"]:
+        if current["Image"] != images.get(service):
+            raise RuntimeError(f"{service} changed outside this release")
+        candidate = step["rollback_candidate"] = {"container": current["Id"],
+                                                  "image": current["Image"]}
+        api = rows["companion-api"]
+        observed = ledger(api)
+        if step.get("unknown_after_stop", observed["unknown"]) != observed["unknown"]:
+            candidate["warnings"] = ["MODEL_COST_UNKNOWN_CHANGED_DURING_CANDIDATE"]
+        if current["State"]["Running"] or current["State"].get("Restarting"):
+            stop_worker(api, service, current, state_directory, candidate, observed)
+        else:
+            candidate.update(exit_code=current["State"]["ExitCode"],
+                             stopped_at=current["State"]["FinishedAt"], after_exit=observed)
+    locks = Path("/proc/locks").read_text()
+    if any(lock_holders(path, locks) for path in lock_paths(state_directory, service)):
+        raise RuntimeError(f"{service} still has a worker lock before recovery")
+    images[service] = row["Image"]
     write_override(override, images)
     docker(*compose(row, override), "up", "-d", "--no-deps", "--no-build", "--pull", "never",
            "--force-recreate", service, timeout=300)
+    recovered = wait_started(project, service, row["Image"], state_directory, row)
+    step.update(rollback="OLD_IMAGE", rollback_container=recovered["Id"],
+                rollback_image=recovered["Image"], rollback_ready_at=datetime.now(UTC).isoformat())
 
 
 def main():
@@ -242,14 +288,19 @@ def main():
     for service in services:
         try:
             roll(args.project, service, args.core_image, args.state_directory, override, images,
-                 receipt)
+                 receipt, expected=rows[service])
         except Exception as error:  # noqa: BLE001 - report, put the old image back, stop
-            receipt["steps"][-1:] and receipt["steps"][-1].update(
-                result="FAILED", error=str(error)[:300])
-            if service in images or not inspect(args.project)[service]["State"]["Running"]:
-                restore(args.project, service, rows[service], override, images)
-                # Only the image goes back; jobs, deliveries and ledger rows stay as written.
-                receipt["steps"][-1:] and receipt["steps"][-1].update(rollback="OLD_IMAGE")
+            if not receipt["steps"] or receipt["steps"][-1]["service"] != service:
+                receipt["steps"].append({"service": service})
+            step = receipt["steps"][-1]
+            step.update(result="FAILED", error=str(error)[:300])
+            try:
+                if "stop_started" in step:
+                    restore(args.project, service, rows[service], args.state_directory,
+                            override, images, step)
+            except Exception as rollback_error:
+                step.update(rollback="STOP_RELEASE_REQUIRED",
+                            rollback_error=str(rollback_error)[:300])
             receipt["stopped_at"] = service
             status = 2
             break

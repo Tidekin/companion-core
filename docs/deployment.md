@@ -107,6 +107,9 @@ python3 scripts/release_plan.py --project companion-main \
 脚本在任一步失败时立即停止，不再处理后面的服务。回退只换回旧镜像：新进程已经写入的账本、
 发送确认、隐私删除和 Bridge journal 记录保持原样，不会被删除或改写。
 
+Core worker 滚动回退使用停止前记录的镜像 ID。回执中的 `OLD_IMAGE` 表示已核对容器镜像、
+运行状态、配置和 worker 锁。回退核验失败时，回执记录 `STOP_RELEASE_REQUIRED` 及原因。
+
 ### 替换 Bridge、Reader 和 UI
 
 ```bash

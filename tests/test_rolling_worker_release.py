@@ -4,6 +4,8 @@ import json
 import os
 import subprocess
 import sys
+from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -96,6 +98,158 @@ def test_override_changes_only_rolled_images(tmp_path):
         "-f", "/srv/a.json", "-f", "/srv/b.json", "-f", str(path)]
 
 
+@pytest.fixture
+def host_locks(monkeypatch):
+    original_read = Path.read_text
+
+    def read(path, *args, **kwargs):
+        return "synthetic locks" if path == Path("/proc/locks") else original_read(
+            path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+
+
+@pytest.mark.parametrize("case", ["ready", "not_ready", "unclean_stop", "exited"])
+def test_rollback_stops_candidate_pins_previous_image_and_checks_worker(
+    tmp_path, monkeypatch, host_locks, case,
+):
+    service = "companion-worker"
+    old = row(service)
+    current = row(service, NEW, Running=case != "exited", ExitCode=1, FinishedAt="before-rollback")
+    current["Id"] = "failed-candidate"
+    override = tmp_path / "rolling.json"
+    images = {service: NEW, "companion-content-worker": NEW}
+    calls = []
+    step = {"unknown_after_stop": 0}
+    snapshot = dict(authority=[1, "ACTIVE"], unknown=1, jobs={}, deliveries={})
+    snapshots = iter((snapshot, {**snapshot, "unknown": 2}))
+    monkeypatch.setattr(rolling, "inspect", lambda _: {service: current,
+                                                       "companion-api": row("companion-api")})
+    monkeypatch.setattr(rolling, "lock_holders", lambda *_: [])
+    monkeypatch.setattr(rolling, "ledger", lambda _: next(snapshots))
+
+    def docker(*args, **kwargs):
+        if args[0] == "stop":
+            assert args == ("stop", "--time", str(rolling.GRACE_SECONDS), "failed-candidate")
+            calls.append("stop")
+            return
+        if args[0] == "inspect":
+            assert args[1] == "failed-candidate"
+            return SimpleNamespace(stdout=json.dumps([{"State": {
+                "Running": False, "ExitCode": 1 if case == "unclean_stop" else 0,
+                "FinishedAt": "mock-stop"}}]))
+        assert "--force-recreate" in args
+        resolved = json.loads(override.read_text())["services"]
+        assert resolved[service]["image"] == OLD
+        assert resolved["companion-content-worker"]["image"] == NEW
+        calls.append("recreate")
+
+    def wait(project, name, image, state_directory, previous):
+        assert (name, image, state_directory, previous) == (service, OLD, tmp_path, old)
+        calls.append("check")
+        if case == "not_ready":
+            raise RuntimeError("worker did not stay up")
+        return {"Id": "recovered", "Image": OLD}
+
+    monkeypatch.setattr(rolling, "docker", docker)
+    monkeypatch.setattr(rolling, "wait_started", wait)
+    if case in {"ready", "exited"}:
+        rolling.restore("test", service, old, tmp_path, override, images, step)
+        assert (step["rollback"], step["rollback_container"], step["rollback_image"]) == (
+            "OLD_IMAGE", "recovered", OLD)
+        assert calls == ([] if case == "exited" else ["stop"]) + ["recreate", "check"]
+    else:
+        with pytest.raises(RuntimeError, match="did not stay up|did not stop cleanly"):
+            rolling.restore("test", service, old, tmp_path, override, images, step)
+        assert "rollback" not in step
+        assert calls == (["stop"] if case == "unclean_stop" else ["stop", "recreate", "check"])
+    candidate = step["rollback_candidate"]
+    assert "MODEL_COST_UNKNOWN_CHANGED_DURING_CANDIDATE" in candidate["warnings"]
+    if case != "exited":
+        assert candidate["unknown_before"] == 1 and candidate["unknown_after_stop"] == 2
+        assert "MODEL_COST_UNKNOWN_CHANGED" in candidate["warnings"]
+
+
+def test_rollback_preserves_running_original(tmp_path, monkeypatch):
+    old = row("companion-worker")
+    monkeypatch.setattr(rolling, "inspect", lambda _: {"companion-worker": old})
+    monkeypatch.setattr(rolling, "docker", lambda *_: pytest.fail("old worker was running"))
+    step = {}
+    rolling.restore("project", "companion-worker", old, tmp_path, tmp_path / "unused", {}, step)
+    assert step == {"rollback": "ORIGINAL_RUNNING"}
+
+
+@pytest.mark.parametrize("stop_attempted", [False, True])
+def test_failure_receipt_distinguishes_preflight_from_unconfirmed_rollback(
+    tmp_path, monkeypatch, stop_attempted,
+):
+    service = "companion-worker"
+    old = row(service)
+    plan_path, output = tmp_path / "plan.json", tmp_path / "release"
+    plan_path.write_text("{}")
+    monkeypatch.setattr(sys, "argv", ["rolling", "--plan", str(plan_path), "--core-image", NEW,
+                                      "--state-directory", str(tmp_path), "--output", str(output)])
+    monkeypatch.setattr(rolling, "inspect", lambda *_: {service: old})
+    monkeypatch.setattr(rolling, "docker", lambda *_: SimpleNamespace(stdout=NEW))
+    monkeypatch.setattr(rolling, "plan_services", lambda *_: [service])
+
+    def roll(*args, expected):
+        assert expected is old
+        if stop_attempted:
+            args[-1]["steps"].append({"service": service, "stop_started": "mock-start"})
+        raise RuntimeError("mock failure")
+
+    def restore(*args):
+        assert stop_attempted
+        raise RuntimeError("candidate lock still held")
+
+    monkeypatch.setattr(rolling, "roll", roll)
+    monkeypatch.setattr(rolling, "restore", restore)
+    assert rolling.main() == 2
+    receipt = json.loads((output / "receipt.json").read_text())
+    assert receipt["stopped_at"] == service and len(receipt["steps"]) == 1
+    step = receipt["steps"][0]
+    assert step["result"] == "FAILED" and step["error"] == "mock failure"
+    if stop_attempted:
+        assert step["rollback"] == "STOP_RELEASE_REQUIRED" and "lock" in step["rollback_error"]
+    else:
+        assert "rollback" not in step
+
+
+@pytest.mark.parametrize("steady_owner", [True, False])
+def test_ready_requires_own_child_pid_for_each_lock_in_both_samples(
+    tmp_path, monkeypatch, host_locks, steady_owner,
+):
+    service = "companion-life-worker"
+    current = row(service, NEW, StartedAt="mock-start")
+    current["Id"] = "replacement"
+    samples = []
+
+    def top(*args, **kwargs):
+        assert args == ("top", "replacement", "-eo", "pid")
+        samples.append(len(samples))
+        return SimpleNamespace(returncode=0, stdout="PID\n 111\n 222")
+
+    def holders(path, locks, *, exclusive):
+        assert exclusive
+        if path.name == "diary-worker.lock" and (
+            len(samples) == 1 or len(samples) == 3 and not steady_owner
+        ):
+            return [999]
+        return [222]
+
+    monkeypatch.setattr(rolling, "docker", top)
+    monkeypatch.setattr(rolling, "inspect", lambda _: {service: current})
+    monkeypatch.setattr(rolling, "lock_holders", holders)
+    monkeypatch.setattr(rolling.time, "sleep", lambda _: None)
+    if steady_owner:
+        assert rolling.wait_started("project", service, NEW, tmp_path, row(service)) is current
+    else:
+        with pytest.raises(RuntimeError, match="did not stay up"):
+            rolling.wait_started("project", service, NEW, tmp_path, row(service))
+    assert len(samples) == 3
+
+
 def test_life_worker_waits_for_both_of_its_locks(tmp_path):
     from companion.worker_lock import single_worker
 
@@ -138,9 +292,6 @@ def test_ledger_reads_native_rows_through_the_api_configuration(core, tmp_path, 
 def test_cost_unknown_warning_preserves_clean_stop_and_lock_requirements(
     tmp_path, monkeypatch, exit_code, held,
 ):
-    from pathlib import Path
-    from types import SimpleNamespace
-
     current = rows()
     before = {"authority": [1, "ACTIVE"], "unknown": 0, "jobs": {}, "deliveries": {}}
     after = {**before, "unknown": 1}
