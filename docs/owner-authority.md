@@ -46,8 +46,9 @@ Core Journal 的字节解码沿用 Bridge 的有界前缀机制，源字节和�
 | `max_items` | 10000 | 容量上限，只防失控；达到后停止新增，不淘汰已有牢记 |
 | `max_excerpt_chars` | 120 | 每条节选的字数上限 |
 
-需要 `memory` 用途且 `memory_scope=owner_private`。授权挂着承接的 UNKNOWN（`unknown_carry_sha256`）时，也可以单独新增或撤回这一项，其余字段必须完全不变，见[承接合同](qq-beta/p0-model-carry-contract.md#keepsake-grant-or-revocation)。当前版本只校验和保存这项授权，尚未改变
-到期处理；行为设计见[牢记设计稿](plans/2026-11-16-memory-keepsakes.md)。
+需要 `memory` 用途且 `memory_scope=owner_private`。授权挂着承接的 UNKNOWN（`unknown_carry_sha256`）时，也可以单独新增或撤回这一项，其余字段必须完全不变，见[承接合同](qq-beta/p0-model-carry-contract.md#keepsake-grant-or-revocation)。
+
+原文到期时，Core 只在当前授权有效时新建节选。临时停用本地运行配置会暂停新增，已登记节选继续遵守原期限和可核实的现行授权期限，以较早者为准。原授权日志暂不可核实时，已登记节选仍受原期限约束，普通消息照常到期。已核实的 STOP、撤回、授权过期或受控恢复的新代际会让旧节选进入正常清理。主人明确遗忘时立即执行原遗忘流程。见[牢记设计稿](plans/2026-11-16-memory-keepsakes.md)。
 
 ## 动态授权
 
