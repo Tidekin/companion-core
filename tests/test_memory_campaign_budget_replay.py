@@ -1,6 +1,7 @@
 """Replay and admission against a single campaign ledger shared by native persona processes."""
 
 import json
+import os
 import subprocess
 import sys
 
@@ -53,12 +54,27 @@ b.unknown('other', .999, 'transport')
     assert budget.snapshot()[1][judge_request]["state"] == "RESERVED"
 
 
-@pytest.mark.parametrize("change", ["replace", "shrink", "truncate_and_grow", "same_size"])
-def test_changed_file_rebuilds_balances_before_admission(tmp_path, campaign_runner, change):
+@pytest.mark.parametrize("change", [
+    "replace", "shrink", "truncate_and_grow", "same_size", "same_size_then_local_append"])
+def test_changed_file_rebuilds_balances_before_admission(
+        tmp_path, campaign_runner, monkeypatch, change):
     path = tmp_path / "ledger.jsonl"
     budget = meter(path)
     budget.append({"id": "a", "state": "SETTLED", "charged_or_held_cny": 0.1})
     budget.append({"id": "b", "state": "UNKNOWN", "charged_or_held_cny": 0.2})
+    previous = path.stat()
+    if change.startswith("same_size"):
+        # Some filesystems also report identical change times for rapid writes.
+        # Keep the real bytes, sizes, identities and modification times in the test.
+        fstat = os.fstat
+        def same_change_time(fd):
+            info = fstat(fd)
+            if os.path.samestat(info, previous):
+                return os.stat_result(info, {
+                    "st_ctime_ns": previous.st_ctime_ns, "st_mtime_ns": info.st_mtime_ns,
+                    "st_atime_ns": info.st_atime_ns})
+            return info
+        monkeypatch.setattr(os, "fstat", same_change_time)
     assert budget.snapshot()[0] == pytest.approx(.3)
     raw = path.read_bytes()
     replacement = raw.replace(b"0.1", b"1.1")
@@ -72,6 +88,14 @@ def test_changed_file_rebuilds_balances_before_admission(tmp_path, campaign_runn
         other.replace(path)
     else:
         path.write_bytes(replacement)
+    if change.startswith("same_size"):
+        os.utime(path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+        current = path.stat()
+        assert (current.st_ino, current.st_size, current.st_mtime_ns) == (
+            previous.st_ino, previous.st_size, previous.st_mtime_ns)
+    if change == "same_size_then_local_append":
+        budget.unknown("b", .2, "no provider response")
+        assert budget.snapshot() == meter(path).snapshot()
     with pytest.raises(RuntimeError, match="CNY_CAP"):
         budget.reserve({"max_tokens": 1}, "inference")
     assert budget.snapshot() == meter(path).snapshot()

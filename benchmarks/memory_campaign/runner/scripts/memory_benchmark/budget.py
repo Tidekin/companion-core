@@ -26,15 +26,11 @@ class Budget:
         self._reset()
 
     def _reset(self):
-        self._revision = None
+        self._offset = 0
         self._digest = hashlib.sha256()
         self._latest = {}
         self._used = Fraction()
         self._unpriced = set()
-
-    @staticmethod
-    def _file_revision(info):
-        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     def _apply(self, row):
         previous = self._latest.get(row["id"], {})
@@ -55,35 +51,30 @@ class Budget:
             raise ValueError("Missing charged_or_held_cny in campaign ledger")
         return float(self._used)
 
+    def _matches_prefix(self, stream):
+        """Content, including the final record boundary, identifies the cached prefix."""
+        remaining = self._offset
+        if not remaining:
+            return True
+        digest = hashlib.sha256()
+        while remaining:
+            block = stream.read(min(remaining, 1024 * 1024))
+            if not block:
+                return False
+            digest.update(block)
+            remaining -= len(block)
+        return digest.digest() == self._digest.digest() and (
+            block.endswith(b"\n") or not stream.peek(1))
+
     def _refresh(self):
-        """Read other writers' updates under FileLock. Rebuild on replacement or truncation."""
+        """Verify cached bytes under FileLock, then decode only new ledger records."""
         try:
             stream = self.path.open("rb")
         except FileNotFoundError:
             self._reset()
             return
         with stream:
-            revision = self._file_revision(os.fstat(stream.fileno()))
-            previous = self._revision
-            if previous == revision:
-                return
-            continued = False
-            if previous and previous[:2] == revision[:2] and previous[2] < revision[2]:
-                # An in-place truncate-and-regrow can have the same inode and a larger size.
-                # Verify the prefix in blocks before trusting its previously decoded rows.
-                prefix = hashlib.sha256()
-                remaining = previous[2]
-                while remaining:
-                    block = stream.read(min(remaining, 1024 * 1024))
-                    if not block:
-                        break
-                    prefix.update(block)
-                    remaining -= len(block)
-                continued = remaining == 0 and prefix.digest() == self._digest.digest()
-                if continued and previous[2]:
-                    stream.seek(previous[2] - 1)
-                    continued = stream.read(1) == b"\n"
-            if not continued:
+            if not self._matches_prefix(stream):
                 self._reset()
                 stream.seek(0)
             try:
@@ -93,7 +84,7 @@ class Budget:
             except Exception:
                 self._reset()
                 raise
-            self._revision = revision
+            self._offset = stream.tell()
 
     @classmethod
     def from_context(cls, config):
@@ -108,20 +99,14 @@ class Budget:
     def append(self, row):
         self.path.parent.mkdir(parents=True, exist_ok=True)
         line = (json.dumps(row, ensure_ascii=False) + "\n").encode()
-        with self.lock:
-            with self.path.open("a+b") as stream:
-                previous = self._file_revision(os.fstat(stream.fileno()))
-                if previous[2]:
-                    stream.seek(-1, os.SEEK_END)
-                    if stream.read(1) != b"\n":
-                        line = b"\n" + line
-                stream.write(line)
-                stream.flush()
-                os.fsync(stream.fileno())
-            if self._revision == previous:
-                self._apply(json.loads(line))
-                self._digest.update(line)
-                self._revision = self._file_revision(self.path.stat())
+        with self.lock, self.path.open("a+b") as stream:
+            if stream.tell():
+                stream.seek(-1, os.SEEK_END)
+                if stream.read(1) != b"\n":
+                    line = b"\n" + line
+            stream.write(line)
+            stream.flush()
+            os.fsync(stream.fileno())
 
     def snapshot(self):
         with self.lock:
