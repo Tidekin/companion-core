@@ -140,6 +140,54 @@ def test_moment_pictures_count_toward_the_total_daily_image_limit(core, tmp_path
         "state": "EXPIRED", "error_code": "IMAGE_GENERATION_DAILY_LIMIT"}
 
 
+def test_forgetting_queued_picture_leaves_both_image_allowances_available(core, tmp_path):
+    from companion import image_generation
+    from companion.owner_authority import current
+
+    moment_id = drawn(core, tmp_path, moments_image_daily_limit=1)
+    view = current(core.store, core.settings, core.clock, purpose="moments")
+    assert not moment_images.offered(core.store, core.settings, view,
+                                     ["PRIVATE_MOMENT"], core.clock())
+    with core.store.transaction(control_write=True):
+        moments.forget(core.store, core.ledger, moment_id, core.clock())
+    assert moment_images.offered(core.store, core.settings, view, ["PRIVATE_MOMENT"], core.clock())
+    job = {"job_id": "new", "conversation_id": "new"}
+    assert image_generation._limit(core.store, core.settings, config(max_daily_images=1),
+                                   job, core.clock()) is None
+    assert not core.store.one("SELECT 1 FROM model_usage WHERE scenario='moment_image'")
+
+
+def test_cross_midnight_picture_charges_its_reservation_day_even_after_erasure(core, tmp_path):
+    from datetime import UTC, timedelta
+    from zoneinfo import ZoneInfo
+
+    from companion import image_generation
+    from companion.owner_authority import current
+
+    moment_id = drawn(core, tmp_path, moments_image_daily_limit=1)
+    local = core.clock.now.astimezone(ZoneInfo(core.settings.timezone))
+    midnight = (local + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    queued = (midnight - timedelta(minutes=1)).astimezone(UTC).isoformat(timespec="microseconds")
+    core.store.execute("UPDATE moment_images SET created_at=%s WHERE moment_id=%s",
+                       (queued, moment_id))
+    core.clock.now = (midnight + timedelta(minutes=1)).astimezone(UTC)
+    provide(core, lambda request: image_reply(png()))
+    assert run(moment_images.run_once(core))
+    assert core.store.one("SELECT state FROM moment_images WHERE moment_id=%s",
+                          (moment_id,))["state"] == "READY"
+    with core.store.transaction(control_write=True):
+        moments.forget(core.store, core.ledger, moment_id, core.clock())
+    assert image_generation.daily_reservations(core.store, core.settings, queued)["moments"] == 0
+    assert image_generation.daily_reservations(core.store, core.settings, core.clock()) == {
+        "moments": 1, "total": 1}
+    view = current(core.store, core.settings, core.clock, purpose="moments")
+    assert not moment_images.offered(core.store, core.settings, view,
+                                     ["PRIVATE_MOMENT"], core.clock())
+    assert image_generation._limit(core.store, core.settings, config(max_daily_images=1),
+                                   {"job_id": "new", "conversation_id": "new"},
+                                   core.clock()) == "IMAGE_GENERATION_DAILY_LIMIT"
+
+
 def test_a_picture_prompt_belongs_only_to_a_moment():
     base = {"action": "SHARE", "source_event_ids": ["evt_a"], "reason": "r", "text": "t"}
     assert LifeDecision.model_validate(
@@ -249,3 +297,8 @@ def test_dead_worker_recovery_preserves_fees_files_and_native_feed(
         assert row["billed_micro_usd"] == row["accounted_micro_usd"]
         assert row["accounted_micro_usd"] == row["reserved_micro_usd"] > 0
         assert row["dispatched_at"] is not None
+    from companion import image_generation
+
+    expected = 0 if phase == "reserved" else 1
+    assert image_generation.daily_reservations(core.store, core.settings, core.clock()) == {
+        "moments": expected, "total": expected}

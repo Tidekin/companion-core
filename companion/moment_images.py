@@ -91,14 +91,6 @@ def discard(store, moment_id, slot, *, state_directory=None):
     target.with_suffix(".tmp").unlink(missing_ok=True)
 
 
-def _today(store, settings, now):
-    """Pictures that reached a provider reservation today, from chat and moments."""
-    day, _ = image_generation._day_and_month(settings, now)
-    return store.one(
-        "SELECT COUNT(*) AS n FROM moment_images WHERE created_at >= %s "
-        "AND state NOT IN ('QUEUED','EXPIRED')", (day,))["n"]
-
-
 def offered(store, settings, view, destinations, now):
     """Whether this Life decision may ask for a picture with its moment."""
     if "PRIVATE_MOMENT" not in destinations or not {"moments", "expression"} <= set(
@@ -106,10 +98,12 @@ def offered(store, settings, view, destinations, now):
         return False
     if not image_generation.enabled(settings, settings.image_generation):
         return False
-    day, _ = image_generation._day_and_month(settings, now)
-    queued = store.one("SELECT COUNT(*) AS n FROM moment_images WHERE created_at >= %s "
-                       "AND state <> 'EXPIRED'", (day,))["n"]
-    return queued < settings.moments_image_daily_limit
+    used = image_generation.daily_reservations(store, settings, now)
+    earliest = datetime.fromisoformat(now) - timedelta(seconds=QUEUE_SECONDS)
+    queued = store.one("SELECT COUNT(*) AS n FROM moment_images WHERE state='QUEUED' "
+                       "AND created_at::timestamptz > %s", (earliest,))["n"]
+    return (used["moments"] + queued < settings.moments_image_daily_limit
+            and used["total"] + queued < settings.image_generation.max_daily_images)
 
 
 def offered_now(store, settings, destinations, now):
@@ -244,10 +238,9 @@ async def run_once(core, *, allow_draw=True):
 
 async def _draw(core, store, moment_id, created_at):
     settings, now = core.settings, core.clock()
-    stale = datetime.fromisoformat(created_at) + timedelta(seconds=QUEUE_SECONDS) \
-        <= datetime.fromisoformat(now)
+    expires_at = datetime.fromisoformat(created_at) + timedelta(seconds=QUEUE_SECONDS)
     if not available(core):
-        if not stale:
+        if expires_at > datetime.fromisoformat(now):
             return False
         with store.transaction():
             _expire(store, moment_id, now, "MOMENT_IMAGE_PROVIDER_UNAVAILABLE")
@@ -267,15 +260,17 @@ async def _draw(core, store, moment_id, created_at):
             except CoreError:
                 _expire(store, moment_id, now, "MOMENT_IMAGE_AUTHORITY_REQUIRED")
                 return True
-            if prompt is None or stale:
+            now = core.clock()
+            if prompt is None or expires_at <= datetime.fromisoformat(now):
                 _expire(store, moment_id, now,
                         "MOMENT_IMAGE_SOURCE_GONE" if prompt is None else "MOMENT_IMAGE_STALE")
                 return True
-            day, _ = image_generation._day_and_month(settings, now)
-            chat = store.one("SELECT COUNT(*) AS n FROM generated_images WHERE created_at >= %s",
-                             (day,))["n"]
-            if chat + _today(store, settings, now) >= cfg.max_daily_images:
+            used = image_generation.daily_reservations(store, settings, now)
+            if used["total"] >= cfg.max_daily_images:
                 _expire(store, moment_id, now, "IMAGE_GENERATION_DAILY_LIMIT")
+                return True
+            if used["moments"] >= settings.moments_image_daily_limit:
+                _expire(store, moment_id, now, "MOMENT_IMAGE_DAILY_LIMIT")
                 return True
             cloud_budget.reserve(
                 store, settings, reference_type="model", reference_id=usage_id,
