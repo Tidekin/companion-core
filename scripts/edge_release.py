@@ -111,23 +111,35 @@ def version(row):
                                     if k in labels}}
 
 
-def check_ready(group, row, directory, started):
+def check_ready(group, row, directory):
     state = row["State"]
     if not state["Running"]:
         return False
     if "Health" in state and state["Health"]["Status"] != "healthy":
         return False
     if group == "bridge":
-        return lock_held(directory) and bool(events(row["Id"], "ws_connected", started))
+        processes = rolling.docker("top", row["Id"], "-eo", "pid", check=False, timeout=10)
+        if processes.returncode:
+            return False
+        pids = {int(pid) for pid in processes.stdout.split() if pid.isdigit()}
+        try:
+            holders = rolling.lock_holders(directory / "instance.lock",
+                                           Path("/proc/locks").read_text(), exclusive=True)
+        except FileNotFoundError:
+            return False
+        active = custody(row)
+        return (bool(pids.intersection(holders)) and active.get("state") == "ACTIVE"
+                and not active.get("stop_requested")
+                and bool(events(row["Id"], "ws_connected", state["StartedAt"])))
     return True
 
 
-def wait_ready(project, group, service, image, old, directory, started):
+def wait_ready(project, group, service, image, old, directory):
     deadline = time.monotonic() + START_SECONDS
     while time.monotonic() < deadline:
         row = rolling.inspect(project).get(service)
         if (row and row["Image"] == image and row["Id"] != old["Id"]
-                and check_ready(group, row, directory, started)):
+                and check_ready(group, row, directory)):
             break
         time.sleep(1)
     else:
@@ -141,21 +153,19 @@ def wait_ready(project, group, service, image, old, directory, started):
         raise RuntimeError(f"{service} did not become ready in {START_SECONDS}s: "
                            + " ".join(tail)[-200:])
     ready = now()
+    first = row
     time.sleep(STEADY_SECONDS)
-    row = rolling.inspect(project)[service]
-    if not row["State"]["Running"] or row["RestartCount"]:
-        raise RuntimeError(f"{service} did not stay up")
+    row = rolling.inspect(project).get(service)
+    if (not row or row["Id"] != first["Id"] or row["Image"] != image or row["RestartCount"]
+            or row["State"]["StartedAt"] != first["State"]["StartedAt"]
+            or not check_ready(group, row, directory)):
+        raise RuntimeError(f"{service} did not stay ready")
     if rolling.effective(row) != rolling.effective(old):
         raise RuntimeError(f"{service} configuration changed beyond the image")
     return row, ready
 
 
-def replace(project, group, service, image, override, images, receipt):
-    old = rolling.inspect(project)[service]
-    directory = data_dir(old) if group == "bridge" else None
-    step = {"group": group, "service": service, "old_container": old["Id"],
-            "old": version(old), "stop_started": now()}
-    receipt["steps"].append(step)
+def stop(group, service, old, directory, step):
     if group == "bridge":
         before = custody(old)
         step["custody_before"] = before
@@ -164,6 +174,7 @@ def replace(project, group, service, image, override, images, receipt):
         if before.get("unsettled_sends"):
             raise RuntimeError("Bridge has an unsettled send; reconcile it first")
     grace = GRACE_SECONDS[group]
+    step["stop_started"] = now()
     rolling.docker("stop", "--time", str(grace), old["Id"], timeout=grace + 60)
     stopped = json.loads(rolling.docker("inspect", old["Id"]).stdout)[0]["State"]
     step.update(stopped_at=stopped["FinishedAt"], exit_code=stopped["ExitCode"])
@@ -178,14 +189,24 @@ def replace(project, group, service, image, override, images, receipt):
             raise RuntimeError(f"Bridge did not stop cleanly (exit {stopped['ExitCode']})")
         if lock_held(directory):
             raise RuntimeError("Bridge still holds instance.lock after stopping")
-        if after.get("unsettled_sends") or after.get("state") != "ACTIVE":
+        if (after.get("unsettled_sends") or after.get("state") != "ACTIVE"
+                or after.get("stop_requested")):
             raise RuntimeError("Bridge stop left an unsettled send or a stopped custody")
+    step["stop_verified"] = True
+
+
+def replace(project, group, service, image, override, images, step, old):
+    directory = data_dir(old) if group == "bridge" else None
+    step.update(old_container=old["Id"], old=version(old))
+    if rolling.inspect(project)[service]["Id"] != old["Id"]:
+        raise RuntimeError(f"{service} changed since the plan was checked")
+    stop(group, service, old, directory, step)
     images[service] = image
     rolling.write_override(override, images)
     started = now()
     rolling.docker(*rolling.compose(old, override), "up", "-d", "--no-deps", "--no-build",
                    "--pull", "never", "--force-recreate", service, timeout=300)
-    new, ready = wait_ready(project, group, service, image, old, directory, started)
+    new, ready = wait_ready(project, group, service, image, old, directory)
     step.update(new_container=new["Id"], new=version(new), started=new["State"]["StartedAt"],
                 ready_at=ready, result="REPLACED")
     if group == "bridge":
@@ -195,22 +216,30 @@ def replace(project, group, service, image, override, images, receipt):
         step["held_inputs"] = events(new["Id"], "owner_input_hold", started)
 
 
-def restore(project, group, service, row, override, images):
-    """Start the old image again; report whether it came back."""
-    images.pop(service, None)
+def restore(project, group, service, row, override, images, evidence):
+    """Drain a running candidate, then verify the pinned original image."""
+    directory = data_dir(row) if group == "bridge" else None
+    current = rolling.inspect(project).get(service)
+    if current and current["State"]["Running"]:
+        if current["Id"] == row["Id"] or current["Image"] != images.get(service):
+            raise RuntimeError(f"Unexpected running {service} before rollback")
+        stop(group, service, current, directory, evidence)
+    elif group == "bridge":
+        # A failed Compose command can leave either an exited candidate or no container.
+        after = custody(row)
+        evidence["custody_before_restore"] = after
+        if ((current and current["State"]["ExitCode"]) or lock_held(directory)
+                or after.get("unsettled_sends")
+                or after.get("state") != "ACTIVE" or after.get("stop_requested")):
+            raise RuntimeError("Bridge requires custody reconciliation before rollback")
+    images[service] = row["Image"]
     rolling.write_override(override, images)
-    started = now()
+    evidence["pinned_image"] = row["Image"]
     rolling.docker(*rolling.compose(row, override), "up", "-d", "--no-deps", "--no-build",
                    "--pull", "never", "--force-recreate", service, timeout=300)
-    directory = data_dir(row) if group == "bridge" else None
-    deadline = time.monotonic() + START_SECONDS
-    while time.monotonic() < deadline:
-        current = rolling.inspect(project).get(service)
-        if (current and current["Image"] == row["Image"] and current["Id"] != row["Id"]
-                and check_ready(group, current, directory, started)):
-            return True
-        time.sleep(1)
-    return False
+    restored, ready = wait_ready(project, group, service, row["Image"], row, directory)
+    evidence.update(container=restored["Id"], image=restored["Image"], ready_at=ready,
+                    started=restored["State"]["StartedAt"], verified_at=now())
 
 
 def main():
@@ -235,15 +264,23 @@ def main():
                "delivery_evidence": "PLATFORM_ACK_ONLY"}
     status = 0
     for group, service in steps:
+        step = {"group": group, "service": service}
+        receipt["steps"].append(step)
         try:
-            replace(args.project, group, service, targets[group], override, images, receipt)
+            replace(args.project, group, service, targets[group], override, images, step,
+                    rows[service])
         except Exception as error:  # noqa: BLE001 - report, put the old image back, stop
-            step = receipt["steps"][-1] if receipt["steps"] else {}
             step.update(result="FAILED", error=str(error)[:300])
-            if service in images or not rolling.inspect(args.project)[service]["State"][
-                    "Running"]:
-                back = restore(args.project, group, service, rows[service], override, images)
-                step["rollback"] = "OLD_IMAGE_RUNNING" if back else "STOP_RELEASE_REQUIRED"
+            if step.get("stop_verified"):
+                evidence = step["rollback_evidence"] = {}
+                try:
+                    restore(args.project, group, service, rows[service], override, images, evidence)
+                    step["rollback"] = "OLD_IMAGE_RUNNING"
+                except Exception as rollback_error:  # noqa: BLE001 - preserve both failures
+                    step.update(rollback="STOP_RELEASE_REQUIRED",
+                                rollback_error=str(rollback_error)[:300])
+            elif "stop_started" in step:
+                step["rollback"] = "STOP_RELEASE_REQUIRED"
             receipt["stopped_at"] = service
             status = 2
             break
