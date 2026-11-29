@@ -1,6 +1,7 @@
 """Signed native text admission over original owner authority, jobs and evidence."""
 
 import json
+from collections import defaultdict
 
 from pydantic import Field
 
@@ -156,16 +157,27 @@ def _waiting_for_input(row, now):
             and row["next_attempt_at"] is not None and row["next_attempt_at"] > now)
 
 
-def _turn(context, row, *, waiting):
-    from companion.native_stream import project
+def _turns(context, selected):
+    """Fetch replies only for the turns this page or subscription will publish."""
+    if not selected:
+        return []
+    ids = [row["event_id"] for row, _ in selected]
+    replies = defaultdict(list)
+    for reply in context.store.rows(
+        "SELECT origin_event_id,message_id,content_json,content_sha256,state,created_at "
+        "FROM outbox WHERE origin_event_id = ANY(%s::text[]) "
+        "AND action_type IN ('native.private.reply','native.private.proactive') "
+        "ORDER BY origin_event_id,record_sequence", (ids,),
+    ):
+        replies[reply["origin_event_id"]].append(reply)
+    return [_turn(context, row, replies[row["event_id"]], waiting=waiting)
+            for row, waiting in selected]
+
+
+def _turn(context, row, replies, *, waiting):
+    from companion.native_stream import project_preview
 
     erased = bool(row["redacted"])
-    replies = context.store.rows(
-        "SELECT message_id,content_json,content_sha256,state,created_at FROM outbox "
-        "WHERE origin_event_id=%s "
-        "AND action_type IN ('native.private.reply','native.private.proactive') "
-        "ORDER BY record_sequence", (row["event_id"],),
-    )
     proactive = row["actor_id"] == "system"
     return {"event_id": row["event_id"], "sequence": row["record_sequence"],
             **({"can_reply_now": True} if waiting else {}),
@@ -178,7 +190,7 @@ def _turn(context, row, *, waiting):
             "redacted": erased, "created_at": row["occurred_at"], "state": row["state"],
             "uncertain": bool(row["uncertain"]),
             "error": row["last_error_code"],
-            "preview": None if proactive else project(context, row["event_id"], redacted=erased),
+            "preview": None if proactive else project_preview(context, row, redacted=erased),
             "replies": [_reply(item, erased) for item in replies]}
 
 
@@ -231,8 +243,7 @@ def sticker(context, message_id):
 
 _HISTORY = (
     "SELECT e.*,j.job_id,j.state,j.last_error_code,j.attempts,j.next_attempt_at,"
-    "c.reply_revision AS current_revision,ac.preview_version AS stream_version,"
-    "ac.preview_json IS NOT NULL AS stream_active,(SELECT jsonb_agg("
+    "c.reply_revision AS current_revision,ac.preview_version,ac.preview_json,(SELECT jsonb_agg("
     "jsonb_build_array(o.message_id,o.state,o.content_sha256) ORDER BY o.record_sequence) "
     "FROM outbox o WHERE o.origin_event_id=e.event_id) AS stream_replies,"
     "EXISTS(SELECT 1 FROM model_usage mu "
@@ -263,17 +274,17 @@ def changes(context, previous):
     _, view = device_view(context)
     scope = (epoch(context.store), view.authority.revision)
     rows = context.store.rows(_HISTORY + 'ORDER BY e.record_sequence DESC LIMIT 100')
-    items, signatures = [], {}
+    selected, signatures = [], {}
     now = context.clock()
     for row in reversed(rows):
         waiting = _waiting_for_input(row, now)
         signature = encode([scope, waiting, *[row[name] for name in (
-            'state', 'redacted', 'last_error_code', 'uncertain', 'stream_version',
+            'state', 'redacted', 'last_error_code', 'uncertain', 'preview_version',
             'stream_replies')]])
         signatures[row['event_id']] = signature
-        if row['stream_active'] or previous.get(row['event_id']) != signature:
-            items.append(_turn(context, row, waiting=waiting))
-    return items, signatures
+        if row['preview_json'] is not None or previous.get(row['event_id']) != signature:
+            selected.append((row, waiting))
+    return _turns(context, selected), signatures
 
 
 def history(context, *, before=None, limit=50, event_id=None):
@@ -293,8 +304,8 @@ def history(context, *, before=None, limit=50, event_id=None):
     more = len(rows) > limit
     rows = rows[:limit]
     now = context.clock()
-    return {"items": [_turn(context, row, waiting=_waiting_for_input(row, now))
-                      for row in reversed(rows)],
+    return {"items": _turns(context, [(row, _waiting_for_input(row, now))
+                                     for row in reversed(rows)]),
             "next_before": rows[-1]["record_sequence"] if rows and more else None}
 
 
@@ -313,4 +324,4 @@ def reply_now(context, event_id, check):
             reply_revision.require_current(store, event_id, row["reply_revision"])
             store.execute("UPDATE jobs SET next_attempt_at=NULL,updated_at=%s WHERE job_id=%s",
                           (now, row["job_id"]))
-        return _turn(context, row, waiting=False)
+        return _turns(context, [(row, False)])[0]
