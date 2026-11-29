@@ -132,8 +132,19 @@ class DemoBackend implements ChatBackend {
   Future<List<Moment>> momentMemories() async => const [];
   final threads = <String, List<MomentComment>>{};
   @override
-  Future<List<MomentComment>> momentComments(String momentId) async =>
-      threads[momentId] ?? const [];
+  Future<MomentCommentPage> momentComments(
+    String momentId, {
+    String? before,
+  }) async {
+    final entries = threads[momentId] ?? const <MomentComment>[];
+    final end = before == null ? entries.length : int.parse(before);
+    final start = end > 60 ? end - 60 : 0;
+    return (
+      items: entries.sublist(start, end),
+      nextCursor: start > 0 ? '$start' : null,
+    );
+  }
+
   @override
   Future<Moment?> latestMoment(DateTime? after) async => feed
       .where(

@@ -270,9 +270,10 @@ def register_routes(app, settings, prefix, auth, authenticate):
             ctx.store, after)}, readonly=True)
 
     @app.get(prefix + "/moments/{moment_id}/comments", dependencies=auth)
-    async def moment_comments(moment_id: str, request: Request):
-        return await execute(request, lambda ctx, check: {"items": moments.comments(
-            ctx.store, moment_id)}, readonly=True)
+    async def moment_comments(moment_id: str, request: Request, before: int | None = None,
+                              limit: int = 60):
+        return await execute(request, lambda ctx, check: moments.comments(
+            ctx.store, moment_id, before=before, limit=limit), readonly=True)
 
     @app.get(prefix + "/moments/memories", dependencies=auth)
     async def moments_memories(request: Request):

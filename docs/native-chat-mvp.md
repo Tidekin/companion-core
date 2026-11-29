@@ -146,7 +146,9 @@ Windows 正式构建使用 `flutter build windows --release`，需分发整个 `
 只多带一个 `moment` 引用：`{"kind":"post"}` 或 `{"kind":"comment","moment_id":...}`。这个引用和
 文字一起计入 `input_sha256`，不能被改指向别的动态；需要授权里有 `moments` 用途。它们走原聊天
 流程：她的回复照常计费、核对来源和记忆提取，只是不出现在对话历史里，而是显示在那条动态下面
-（`GET moments/{id}/comments`）。删除主人自己的帖子走原生事件遗忘。对话页有她新动态时，在输入框
+（`GET moments/{id}/comments`）。评论页默认展示最近 60 条主人评论及各自的回复，页内按时间正序。
+读取更早的一页时，把响应的 `next_cursor` 作为 `before` 传回。她回复新评论时读取此前最近六条。
+删除主人自己的帖子走原生事件遗忘。对话页有她新动态时，在输入框
 上方显示一张预览卡片（`GET moments/latest?after=`），点开进入动态面板；本机记住看过的时间。
 授权与发布规则见[动态设计稿](plans/2026-11-16-native-moments.md)。
 

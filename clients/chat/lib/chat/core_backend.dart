@@ -11,6 +11,7 @@ import '../persistence/vault.dart';
 import 'models.dart';
 
 typedef MomentPage = ({List<Moment> items, String? nextCursor});
+typedef MomentCommentPage = ({List<MomentComment> items, String? nextCursor});
 
 class ConnectionReview {
   const ConnectionReview(this.ready, this.data);
@@ -100,7 +101,7 @@ abstract interface class ChatBackend {
   Stream<void> get momentUpdates;
 
   /// The thread under one moment, oldest first.
-  Future<List<MomentComment>> momentComments(String momentId);
+  Future<MomentCommentPage> momentComments(String momentId, {String? before});
 
   /// Her newest moment after [after], for the chat page's preview card.
   Future<Moment?> latestMoment(DateTime? after);
@@ -179,15 +180,23 @@ class CoreBackend implements ChatBackend {
   }
 
   @override
-  Future<List<MomentComment>> momentComments(String momentId) async => [
-    for (final item
-        in (await _request(
-              'GET',
-              '/v1/console/chat/moments/$momentId/comments',
-            ))['items']
-            as List)
-      MomentComment.fromJson(Map<String, dynamic>.from(item as Map)),
-  ];
+  Future<MomentCommentPage> momentComments(
+    String momentId, {
+    String? before,
+  }) async {
+    final value = await _request(
+      'GET',
+      '/v1/console/chat/moments/$momentId/comments',
+      query: {'before': ?before},
+    );
+    return (
+      items: [
+        for (final item in value['items'] as List)
+          MomentComment.fromJson(Map<String, dynamic>.from(item as Map)),
+      ],
+      nextCursor: value['next_cursor'] as String?,
+    );
+  }
 
   @override
   Future<Moment?> latestMoment(DateTime? after) async {
