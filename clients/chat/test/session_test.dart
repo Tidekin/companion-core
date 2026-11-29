@@ -3,6 +3,7 @@ import 'dart:typed_data';
 
 import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
+import 'package:companion_chat/chat/core_backend.dart';
 import 'package:companion_chat/chat/models.dart';
 import 'package:companion_chat/chat/session.dart';
 import 'package:companion_chat/persistence/database.dart';
@@ -37,14 +38,51 @@ class PagedResume extends DemoBackend {
 class SizeLimitedBackend extends DemoBackend {
   SizeLimitedBackend(super.bot);
   int rejectedUploads = 0;
+  BackendError uploadError = const BackendError(
+    'NATIVE_IMAGE_TOO_LARGE',
+    status: 413,
+  );
 
   @override
   Future<String> submit(PendingMessage message) {
     if (message.images.isNotEmpty) {
       rejectedUploads++;
-      throw const BackendError('NATIVE_IMAGE_TOO_LARGE', status: 413);
+      throw uploadError;
     }
     return super.submit(message);
+  }
+}
+
+class PausedRecentPage extends DemoBackend {
+  PausedRecentPage(super.bot);
+  bool pause = false;
+  final reached = Completer<void>();
+  final release = Completer<void>();
+  final pages = <int?>[];
+
+  @override
+  Future<Map<String, dynamic>> history({int? before}) async {
+    if (!pause) return super.history(before: before);
+    pages.add(before);
+    if (!reached.isCompleted) {
+      reached.complete();
+      await release.future;
+    }
+    return {'items': [], 'next_before': before == null ? 1 : null};
+  }
+}
+
+class RejectedComments extends DemoBackend {
+  RejectedComments(super.bot);
+  final errors = <String, BackendError>{};
+  @override
+  Future<String> submit(PendingMessage message) async =>
+      throw const BackendError('OWNER_AUTHORITY_STALE', status: 403);
+  @override
+  Future<MomentCommentPage> momentComments(String momentId, {String? before}) {
+    final error = errors[momentId];
+    if (error != null) throw error;
+    return super.momentComments(momentId, before: before);
   }
 }
 
@@ -66,6 +104,117 @@ void main() {
     repo = ChatRepository(db, CacheCipher(MemoryVault()));
   });
   tearDown(() => db.close());
+
+  test('after reconnect only a confirmed missing parent clears its rejected comment', () async {
+    final backend = RejectedComments(bot('a'));
+    final session = await create('a', backend);
+    for (final target in ['gone', 'offline', 'present']) {
+      await session.send(
+        'local $target',
+        moment: {'kind': 'comment', 'moment_id': target},
+      );
+    }
+    await session.login('owner');
+    expect(
+      session.state.pending.every(
+        (row) => row.error == 'OWNER_AUTHORITY_STALE',
+      ),
+      isTrue,
+    );
+    final gone = session.state.pending.first;
+    await session.disconnect();
+    backend.errors['gone'] = const BackendError(
+      'MOMENT_NOT_FOUND',
+      status: 404,
+    );
+    backend.errors['offline'] = const BackendError('CONNECTION_UNAVAILABLE');
+    await session.login('owner');
+    expect(await repo.queuedPacket('a', gone.requestId), isNull);
+    expect(session.state.pending.map((row) => row.momentTarget), [
+      'offline',
+      'present',
+    ]);
+  });
+
+  test('an erased signed image is purged instead of returning as an editable draft', () async {
+    final backend = SizeLimitedBackend(bot('a'))
+      ..uploadError = const BackendError('EVENT_ERASED', status: 410);
+    final session = await create('a', backend);
+    await session.send(
+      'erased photo',
+      moment: {'kind': 'post'},
+      images: [
+        (bytes: Uint8List.fromList([1, 2]), mimeType: 'image/png'),
+      ],
+    );
+    final id = session.state.pending.single.requestId;
+    await session.login('owner');
+    expect(await repo.queuedPacket('a', id), isNull);
+    expect(session.state.pending, isEmpty);
+  });
+
+  test(
+    'full requests during a recent-page read await one reconciliation',
+    () async {
+      final backend = PausedRecentPage(bot('a'));
+      final session = await create('a', backend);
+      await session.login('owner');
+      await session.send('old cached text');
+      await session.sync();
+      expect(session.state.turns, hasLength(1));
+      backend.pause = true;
+      final recent = session.sync();
+      await backend.reached.future;
+      final full = session.sync(full: true);
+      expect(session.sync(full: true), same(full));
+      backend.release.complete();
+      await recent;
+      await full;
+      expect(backend.pages, [null, null, 1]);
+      expect(session.state.turns, isEmpty);
+    },
+  );
+
+  test('rejected moments remain editable and other threads keep their queued packets', () async {
+    final backend = SizeLimitedBackend(bot('a'));
+    final session = await create('a', backend);
+    await session.send(
+      'picture',
+      moment: {'kind': 'post'},
+      images: [
+        (bytes: Uint8List.fromList([1, 2]), mimeType: 'image/png'),
+      ],
+    );
+    await session.send(
+      'comment',
+      moment: {'kind': 'comment', 'moment_id': 'moment_a'},
+    );
+    await session.send(
+      'comment',
+      moment: {'kind': 'comment', 'moment_id': 'moment_b'},
+    );
+    expect((await repo.queue('a')).map((item) => item.momentTarget), [
+      'post',
+      'moment_a',
+      'moment_b',
+    ]);
+    await session.login('owner');
+    final rejected = session.state.pending.single;
+    expect(rejected.error, 'NATIVE_IMAGE_TOO_LARGE');
+    final original = (await repo.queuedPacket('a', rejected.requestId))!;
+    expect(original.attachments.single.bytes, [1, 2]);
+    await session.send(
+      'edited',
+      moment: {'kind': 'post'},
+      replaceRejected: rejected.requestId,
+    );
+    await session.sync();
+    expect(session.state.pending, isEmpty);
+    expect(backend.feed.first.text, 'edited');
+    expect(backend.threads['moment_a']!.single.text, 'comment');
+    expect(backend.threads['moment_b']!.single.text, 'comment');
+    expect(backend.records, isEmpty);
+  });
 
   test(
     'reopen confirms the device and sends while older history is still loading',
@@ -180,10 +329,14 @@ void main() {
     final backend = DemoBackend(bot('a'));
     final a = await create('a', backend);
     await a.send('lost acknowledgement');
-    final original = (await repo.queue('a')).single.packet;
+    final requestId = (await repo.queue('a')).single.requestId;
+    final original = (await repo.queuedPacket('a', requestId))!.packet;
     backend.loseNextAcknowledgement = true;
     await a.login('credential');
-    expect(a.state.pending.single.packet, original);
+    expect(
+      (await repo.queuedPacket('a', a.state.pending.single.requestId))!.packet,
+      original,
+    );
     expect(a.state.connected, isFalse);
     await a.sync();
     expect(backend.submissions, 2);

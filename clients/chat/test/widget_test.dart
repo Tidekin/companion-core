@@ -44,10 +44,18 @@ class UiRepository implements ChatRepository {
     TurnWindow? previous,
   }) async => TurnWindow.empty(botId);
   @override
-  Future<List<PendingMessage>> queue(String botId) async =>
-      pending[botId] ?? [];
+  Future<List<QueuedMessage>> queue(String botId) async => [
+    for (final item in pending[botId] ?? <PendingMessage>[]) item.summary,
+  ];
   @override
-  Future<void> enqueue(String botId, PendingMessage message) async {
+  Future<PendingMessage?> queuedPacket(String botId, String requestId) async =>
+      pending[botId]?.where((item) => item.requestId == requestId).firstOrNull;
+  @override
+  Future<void> enqueue(
+    String botId,
+    PendingMessage message, {
+    String? replaceRejected,
+  }) async {
     (pending[botId] ??= []).add(message);
   }
 

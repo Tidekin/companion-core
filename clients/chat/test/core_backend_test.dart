@@ -7,6 +7,7 @@ import 'package:drift/native.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:companion_chat/chat/core_backend.dart';
 import 'package:companion_chat/chat/models.dart';
+import 'package:companion_chat/chat/session.dart';
 import 'package:companion_chat/persistence/database.dart';
 import 'package:companion_chat/persistence/repository.dart';
 import 'package:companion_chat/persistence/vault.dart';
@@ -17,6 +18,7 @@ class Wire implements HttpClientAdapter {
   final requests = <RequestOptions>[];
   bool redirect = false;
   int sessionStatus = 200;
+  int submissionStatus = 200;
   bool requireFreshCsrf = false;
   Completer<void>? loginEntered;
   Future<void>? loginBarrier;
@@ -80,7 +82,11 @@ class Wire implements HttpClientAdapter {
                 'next_before': null,
               },
       ),
-      redirect ? 302 : 200,
+      redirect
+          ? 302
+          : options.path.endsWith('/messages') && options.method == 'POST'
+          ? submissionStatus
+          : 200,
       headers: {
         'content-type': ['application/json'],
         if (login)
@@ -97,6 +103,51 @@ class Wire implements HttpClientAdapter {
 }
 
 void main() {
+  test('restart resends an unconfirmed signed moment and removes only its packet on 202', () async {
+    final db = ChatDatabase(NativeDatabase.memory());
+    addTearDown(db.close);
+    final vault = MemoryVault();
+    final repo = ChatRepository(db, CacheCipher(vault));
+    final bot = BotProfile(
+      id: 'owner',
+      name: 'Owner',
+      endpoint: Uri.parse('https://core.test'),
+    );
+    await repo.addBot(bot);
+    final wire = Wire('owner');
+    CoreBackend backend() => CoreBackend(
+      bot,
+      repo,
+      vault,
+      transport: Dio()..httpClientAdapter = wire,
+    );
+    final original = backend();
+    await original.login('owner');
+    final message = await original.prepare(
+      'one comment',
+      'a' * 32,
+      DateTime.utc(2026),
+      moment: {'kind': 'comment', 'moment_id': 'moment_1'},
+    );
+    await repo.enqueue(bot.id, message);
+    wire.submissionStatus = 503;
+    await expectLater(original.submit(message), throwsA(isA<BackendError>()));
+    original.close();
+    wire.submissionStatus = 202;
+    final restored = BotSession(bot, repo, backend(), autoPoll: false);
+    addTearDown(restored.close);
+    await restored.watch().firstWhere((state) => state.status == '已连接');
+    final requests = wire.requests
+        .where((r) => r.path.endsWith('/messages') && r.method == 'POST')
+        .toList();
+    expect(requests, hasLength(2));
+    final first = requests.first.data as Map;
+    expect(first['capture']['signature'], hasLength(128));
+    expect(first['capture']['event_id'], message.eventId);
+    expect(requests.last.data, first);
+    expect(await repo.queue(bot.id), isEmpty);
+    expect(await repo.turns(bot.id), isEmpty);
+  });
   test(
     'push registration uses the current device session and private origin',
     () async {

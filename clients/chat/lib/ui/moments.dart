@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 
 import '../chat/core_backend.dart';
 import '../chat/models.dart';
+import '../chat/session.dart';
 import 'attachments.dart';
 import 'avatar.dart';
 import 'providers.dart';
@@ -53,14 +54,15 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
   StreamSubscription<void>? updates;
   final composer = TextEditingController();
   List<OutgoingImage> draftImages = [];
-  bool posting = false;
+  final sending = <String>{};
+  final editingRejected = <String, String>{};
   final openThreads = <String>{};
   final threads = <String, MomentCommentPage>{};
   final loadingThreads = <String>{};
   final commentFields = <String, TextEditingController>{};
 
-  ChatBackend get _backend =>
-      ref.read(registryProvider).session(widget.bot).backend;
+  BotSession get session => ref.read(registryProvider).session(widget.bot);
+  ChatBackend get _backend => session.backend;
 
   @override
   void initState() {
@@ -183,32 +185,78 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
     await run(() => _backend.likeMoment(moment.id, liked));
   }
 
-  /// Signs and sends the owner's post or comment the same way as a chat message.
-  Future<void> send(
-    String text,
-    Map<String, dynamic> moment, {
-    List<OutgoingImage> images = const [],
-  }) async {
-    final pending = await _backend.prepare(
-      text,
-      randomId(),
-      DateTime.now(),
-      images: images,
-      moment: moment,
-    );
-    await _backend.submit(pending);
+  Future<void> send(String target, TextEditingController field) async {
+    final text = field.text.trim();
+    final images = target == 'post' ? List.of(draftImages) : <OutgoingImage>[];
+    if ((text.isEmpty && images.isEmpty) || !sending.add(target)) return;
+    setState(() {});
+    await run(() async {
+      await session.send(
+        text,
+        images: images,
+        moment: target == 'post'
+            ? {'kind': 'post'}
+            : {'kind': 'comment', 'moment_id': target},
+        replaceRejected: editingRejected[target],
+      );
+      if (!mounted) return;
+      editingRejected.remove(target);
+      field.clear();
+      if (target == 'post') draftImages = [];
+    });
+    if (mounted) setState(() => sending.remove(target));
   }
 
-  Future<void> post() async {
-    final text = composer.text.trim();
-    if (text.isEmpty && draftImages.isEmpty) return;
-    setState(() => posting = true);
-    await run(() async {
-      await send(text, {'kind': 'post'}, images: draftImages);
-      composer.clear();
-      draftImages = [];
-    });
-    if (mounted) setState(() => posting = false);
+  QueuedMessage? queued(String target) {
+    final pending = ref.watch(
+      chatStateProvider(widget.bot).select(
+        (state) => state.value?.pending
+            .where((row) => row.momentTarget == target)
+            .firstOrNull,
+      ),
+    );
+    return editingRejected[target] == pending?.requestId ? null : pending;
+  }
+
+  Widget queuedSubmission(QueuedMessage row, TextEditingController field) {
+    final target = row.momentTarget!;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        if (row.imageCount > 0)
+          QueuedImages(botId: widget.bot.id, requestId: row.requestId),
+        if (row.text.isNotEmpty) Text(row.text),
+        if (row.error == null)
+          TextButton(
+            onPressed: () => run(session.sync),
+            child: const Text('待确认 · 重新同步'),
+          )
+        else ...[
+          Text('提交被拒绝 · ${row.error}'),
+          TextButton(
+            onPressed: () => run(() async {
+              final packet = await session.repository.queuedPacket(
+                widget.bot.id,
+                row.requestId,
+              );
+              if (!mounted || packet?.error == null) return;
+              setState(() {
+                field.text = packet!.text;
+                if (target == 'post') draftImages = packet.attachments;
+                editingRejected[target] = row.requestId;
+              });
+            }),
+            child: const Text('编辑后重发'),
+          ),
+          TextButton(
+            onPressed: () => run(
+              () => session.discardRejected(momentRequestId: row.requestId),
+            ),
+            child: const Text('移除'),
+          ),
+        ],
+      ],
+    );
   }
 
   Future<void> pickImages() async {
@@ -270,17 +318,6 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
     }
   }
 
-  Future<void> comment(Moment moment) async {
-    final field = commentFields[moment.id];
-    final text = field?.text.trim() ?? '';
-    if (text.isEmpty) return;
-    await run(() async {
-      await send(text, {'kind': 'comment', 'moment_id': moment.id});
-      field!.clear();
-      openThreads.add(moment.id);
-    });
-  }
-
   Future<void> forget(Moment moment) async {
     final confirmed = await showDialog<bool>(
       context: context,
@@ -300,7 +337,15 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
         ],
       ),
     );
-    if (confirmed == true) await run(() => _backend.forgetMoment(moment.id));
+    if (confirmed == true && mounted) {
+      await run(() async {
+        await session.forgetMoment(moment.id);
+        if (mounted) {
+          commentFields[moment.id]?.clear();
+          editingRejected.remove(moment.id);
+        }
+      });
+    }
   }
 
   @override
@@ -393,54 +438,62 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
     );
   }
 
-  Widget _composer() => Container(
-    key: const ValueKey('moment_composer'),
-    margin: const EdgeInsets.only(bottom: 14),
-    padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
-    decoration: BoxDecoration(
-      color: Warm.composer,
-      borderRadius: BorderRadius.circular(16),
-      border: Border.all(color: Warm.bubbleBorder),
-    ),
-    child: Column(
-      crossAxisAlignment: CrossAxisAlignment.start,
-      children: [
-        if (draftImages.isNotEmpty)
-          AttachmentStrip(
-            images: draftImages,
-            onRemove: (index) => setState(() => draftImages.removeAt(index)),
-          ),
-        Row(
-          children: [
-            Expanded(
-              child: TextField(
-                key: const ValueKey('moment_post_text'),
-                controller: composer,
-                minLines: 1,
-                maxLines: 4,
-                maxLength: 500,
-                decoration: const InputDecoration(
-                  hintText: '发一条动态，她会看到',
-                  border: InputBorder.none,
-                  counterText: '',
+  Widget _composer() {
+    final pending = queued('post');
+    final posting = sending.contains('post');
+    return Container(
+      key: const ValueKey('moment_composer'),
+      margin: const EdgeInsets.only(bottom: 14),
+      padding: const EdgeInsets.fromLTRB(12, 6, 6, 6),
+      decoration: BoxDecoration(
+        color: Warm.composer,
+        borderRadius: BorderRadius.circular(16),
+        border: Border.all(color: Warm.bubbleBorder),
+      ),
+      child: pending != null
+          ? queuedSubmission(pending, composer)
+          : Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                if (draftImages.isNotEmpty)
+                  AttachmentStrip(
+                    images: draftImages,
+                    onRemove: (index) =>
+                        setState(() => draftImages.removeAt(index)),
+                  ),
+                Row(
+                  children: [
+                    Expanded(
+                      child: TextField(
+                        key: const ValueKey('moment_post_text'),
+                        controller: composer,
+                        enabled: !posting,
+                        minLines: 1,
+                        maxLines: 4,
+                        maxLength: 500,
+                        decoration: const InputDecoration(
+                          hintText: '发一条动态，她会看到',
+                          border: InputBorder.none,
+                          counterText: '',
+                        ),
+                      ),
+                    ),
+                    IconButton(
+                      tooltip: '添加图片',
+                      onPressed: posting ? null : pickImages,
+                      icon: const Icon(Icons.image_outlined, color: Warm.muted),
+                    ),
+                    FilledButton(
+                      key: const ValueKey('moment_post_send'),
+                      onPressed: posting ? null : () => send('post', composer),
+                      child: const Text('发布'),
+                    ),
+                  ],
                 ),
-              ),
+              ],
             ),
-            IconButton(
-              tooltip: '添加图片',
-              onPressed: posting ? null : pickImages,
-              icon: const Icon(Icons.image_outlined, color: Warm.muted),
-            ),
-            FilledButton(
-              key: const ValueKey('moment_post_send'),
-              onPressed: posting ? null : post,
-              child: const Text('发布'),
-            ),
-          ],
-        ),
-      ],
-    ),
-  );
+    );
+  }
 
   Widget _thread(Moment moment, String name) {
     final field = commentFields.putIfAbsent(
@@ -448,6 +501,8 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
       TextEditingController.new,
     );
     final thread = threads[moment.id];
+    final pending = queued(moment.id);
+    final busy = sending.contains(moment.id);
     return Padding(
       padding: const EdgeInsets.fromLTRB(0, 4, 8, 6),
       child: Column(
@@ -476,29 +531,33 @@ class _MomentsPanelState extends ConsumerState<MomentsPanel> {
                 style: const TextStyle(fontSize: 13, color: Warm.textSoft),
               ),
             ),
-          Row(
-            children: [
-              Expanded(
-                child: TextField(
-                  key: ValueKey('moment_comment_text_${moment.id}'),
-                  controller: field,
-                  maxLength: 300,
-                  decoration: const InputDecoration(
-                    hintText: '评论…',
-                    isDense: true,
-                    counterText: '',
+          if (pending != null)
+            queuedSubmission(pending, field)
+          else
+            Row(
+              children: [
+                Expanded(
+                  child: TextField(
+                    key: ValueKey('moment_comment_text_${moment.id}'),
+                    controller: field,
+                    enabled: !busy,
+                    maxLength: 300,
+                    decoration: const InputDecoration(
+                      hintText: '评论…',
+                      isDense: true,
+                      counterText: '',
+                    ),
+                    onSubmitted: busy ? null : (_) => send(moment.id, field),
                   ),
-                  onSubmitted: (_) => comment(moment),
                 ),
-              ),
-              IconButton(
-                key: ValueKey('moment_comment_send_${moment.id}'),
-                tooltip: '发送评论',
-                onPressed: () => comment(moment),
-                icon: const Icon(Icons.send_rounded, color: Warm.accent),
-              ),
-            ],
-          ),
+                IconButton(
+                  key: ValueKey('moment_comment_send_${moment.id}'),
+                  tooltip: '发送评论',
+                  onPressed: busy ? null : () => send(moment.id, field),
+                  icon: const Icon(Icons.send_rounded, color: Warm.accent),
+                ),
+              ],
+            ),
         ],
       ),
     );

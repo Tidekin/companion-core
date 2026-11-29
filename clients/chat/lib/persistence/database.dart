@@ -32,6 +32,8 @@ class QueueRows extends Table {
   TextColumn get eventId => text().nullable()();
   BlobColumn get payload => blob()();
   BoolColumn get admitted => boolean().withDefault(const Constant(false))();
+  BlobColumn get summary => blob().nullable()();
+  TextColumn get momentTarget => text().nullable()();
   TextColumn get error => text().nullable()();
   IntColumn get ordinal => integer()();
   @override
@@ -59,9 +61,15 @@ class ViewedReplies extends Table {
 class ChatDatabase extends _$ChatDatabase {
   ChatDatabase(super.executor);
   @override
-  int get schemaVersion => 1;
+  int get schemaVersion => 2;
   @override
   MigrationStrategy get migration => MigrationStrategy(
+    onUpgrade: (m, from, to) async {
+      if (from < 2) {
+        await m.addColumn(queueRows, queueRows.summary);
+        await m.addColumn(queueRows, queueRows.momentTarget);
+      }
+    },
     beforeOpen: (_) async {
       await customStatement('PRAGMA foreign_keys = ON');
     },

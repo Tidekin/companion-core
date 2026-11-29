@@ -9,6 +9,16 @@ import 'package:companion_chat/persistence/database.dart';
 import 'package:companion_chat/persistence/repository.dart';
 import 'package:companion_chat/persistence/vault.dart';
 
+class ReadingCipher extends CacheCipher {
+  ReadingCipher(super.vault);
+  final packetsRead = <String>[];
+  @override
+  Future<Object?> open(String botId, String purpose, List<int> value) {
+    if (purpose.startsWith('queue/')) packetsRead.add(purpose);
+    return super.open(botId, purpose, value);
+  }
+}
+
 Map<String, dynamic> turn(String text) => {
   'event_id': 'same-event',
   'sequence': 1,
@@ -24,6 +34,64 @@ Map<String, dynamic> turn(String text) => {
 };
 
 void main() {
+  test('v1 queues migrate once and summaries and capacity checks skip the signed packets', () async {
+    final folder = await Directory.systemTemp.createTemp('companion-v1-queue-');
+    addTearDown(() => folder.delete(recursive: true));
+    final file = File('${folder.path}/chat.db');
+    final vault = MemoryVault();
+    final db = ChatDatabase(NativeDatabase(file));
+    final old = ChatRepository(db, CacheCipher(vault));
+    await old.addBot(
+      BotProfile(id: 'a', name: 'A', endpoint: Uri.parse('https://a.test')),
+    );
+    const message = PendingMessage(
+      requestId: 'original',
+      text: 'private photo',
+      eventId: 'same-event',
+      packet: {
+        'capture': {'signature': 'original-signature'},
+        'images': [
+          {'data_base64': 'AQI=', 'mime_type': 'image/png'},
+        ],
+      },
+    );
+    await old.enqueue('a', message);
+    await db.customStatement('ALTER TABLE queue_rows DROP COLUMN summary');
+    await db.customStatement(
+      'ALTER TABLE queue_rows DROP COLUMN moment_target',
+    );
+    await db.customStatement('PRAGMA user_version = 1');
+    await db.close();
+    final restored = ChatDatabase(NativeDatabase(file));
+    addTearDown(restored.close);
+    final cipher = ReadingCipher(vault);
+    final repo = ChatRepository(restored, cipher);
+    final first = (await repo.queue('a')).single;
+    expect((first.text, first.imageCount), ('private photo', 1));
+    expect(cipher.packetsRead, ['queue/original']);
+    cipher.packetsRead.clear();
+    for (var n = 1; n < 100; n++) {
+      await repo.enqueue(
+        'a',
+        PendingMessage(requestId: 'r$n', text: '', packet: const {}),
+      );
+    }
+    expect(await repo.queue('a'), hasLength(100));
+    await expectLater(
+      repo.enqueue(
+        'a',
+        const PendingMessage(requestId: 'over', text: '', packet: {}),
+      ),
+      throwsA(isA<BackendError>()),
+    );
+    expect(cipher.packetsRead, isEmpty);
+    expect((await repo.queuedPacket('a', 'original'))!.packet, message.packet);
+    expect(cipher.packetsRead, ['queue/original']);
+    await repo.merge('a', [
+      {...turn(''), 'redacted': true, 'replies': []},
+    ]);
+    expect(await repo.queuedPacket('a', 'original'), isNull);
+  });
   test(
     'display window reuses only unchanged ciphertext from the same bot',
     () async {
@@ -191,7 +259,10 @@ void main() {
     );
     final restoredDb = ChatDatabase(NativeDatabase(file));
     final restored = ChatRepository(restoredDb, CacheCipher(vault));
-    expect((await restored.queue('a')).single.packet, packet.packet);
+    expect(
+      (await restored.queuedPacket('a', 'request'))!.packet,
+      packet.packet,
+    );
     expect((await restored.turns('a')).single.text, secret);
     final cipher = CacheCipher(vault);
     final protected = await cipher.seal('a', 'turn/example', {'text': secret});

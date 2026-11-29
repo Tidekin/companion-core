@@ -17,7 +17,7 @@ class ChatState {
     this.review,
   });
   final List<ChatTurn> turns;
-  final List<PendingMessage> pending;
+  final List<QueuedMessage> pending;
   final bool ready;
   final bool connected;
   final String status;
@@ -73,6 +73,8 @@ class BotSession {
   bool _active = false;
   bool _connected = false;
   Future<void>? _syncFlight;
+  bool _syncIsFull = false;
+  int? _syncGeneration;
   int _generation = 0;
   int _publication = 0;
   int _outboxVersion = 0;
@@ -318,6 +320,8 @@ class BotSession {
   Future<void> send(
     String text, {
     List<OutgoingImage> images = const [],
+    Map<String, dynamic>? moment,
+    String? replaceRejected,
   }) async {
     await loaded;
     if ((text.trim().isEmpty && images.isEmpty) || text.runes.length > 20000) {
@@ -331,8 +335,9 @@ class BotSession {
       randomId(),
       clock(),
       images: images,
+      moment: moment,
     );
-    await repository.enqueue(bot.id, packet);
+    await repository.enqueue(bot.id, packet, replaceRejected: replaceRejected);
     _outboxVersion++;
     await _publish('消息已在本机入队');
     if (_active) unawaited(sync());
@@ -354,9 +359,19 @@ class BotSession {
     await _publish(state.status);
   }
 
-  Future<void> discardRejected() async {
-    await repository.discardRejected(bot.id);
+  Future<void> discardRejected({String? momentRequestId}) async {
+    await repository.discardRejected(bot.id, momentRequestId: momentRequestId);
     await _publish('已移除被拒绝且尚未接受的本地消息');
+  }
+
+  Future<void> forgetMoment(String id) async {
+    try {
+      await backend.forgetMoment(id);
+    } on BackendError catch (error) {
+      if (error.code != 'MOMENT_NOT_FOUND') rethrow;
+    }
+    await repository.forgetQueuedMoment(bot.id, id);
+    await _publish(state.status);
   }
 
   Future<void> replyNow(String eventId) {
@@ -372,21 +387,61 @@ class BotSession {
 
   Future<void> sync({bool full = false}) {
     if (!_active || _closed) return Future.value();
-    if (_syncFlight != null) return _syncFlight!;
     final generation = _generation;
-    return _syncFlight = _network(
-      () => _syncNow(full: full, generation: generation),
-    ).whenComplete(() => _syncFlight = null);
+    if (_syncFlight != null &&
+        _syncGeneration == generation &&
+        (!full || _syncIsFull)) {
+      return _syncFlight!;
+    }
+    // A full sync requested during a recent-page read gets the next network slot.
+    _syncIsFull = full;
+    _syncGeneration = generation;
+    late final Future<void> flight;
+    flight = _network(() => _syncNow(full: full, generation: generation))
+        .whenComplete(() {
+          if (identical(_syncFlight, flight)) _syncFlight = null;
+        });
+    return _syncFlight = flight;
   }
 
-  Future<void> _drainOutbox(int generation, {Set<String>? seen}) async {
+  Future<void> _drainOutbox(
+    int generation, {
+    Set<String>? seen,
+    bool checkRejectedComments = false,
+  }) async {
     for (final message in await repository.queue(bot.id)) {
       _guard(generation);
-      if (message.error != null) continue;
+      if (message.error != null) {
+        final target = message.momentTarget;
+        if (checkRejectedComments && target != null && target != 'post') {
+          // This comment is never resubmitted. Check whether another device
+          // forgot its parent while this device was offline.
+          try {
+            await backend.momentComments(target);
+          } on BackendError catch (error) {
+            if (error.status == 401 || error.status == 403) rethrow;
+            if (error.code == 'MOMENT_NOT_FOUND') {
+              _guard(generation);
+              await repository.removeQueued(bot.id, message.requestId);
+            }
+          }
+        }
+        continue;
+      }
       try {
         var eventId = message.eventId;
         if (!message.admitted) {
-          eventId = await backend.submit(message);
+          final packet = await repository.queuedPacket(
+            bot.id,
+            message.requestId,
+          );
+          _guard(generation);
+          if (packet == null || packet.error != null) continue;
+          eventId = await backend.submit(packet);
+          if (message.momentTarget != null) {
+            await repository.removeQueued(bot.id, message.requestId);
+            continue;
+          }
           await repository.accepted(bot.id, message.requestId, eventId);
         }
         _guard(generation);
@@ -397,6 +452,14 @@ class BotSession {
           seen?.addAll(items.map((item) => item['event_id'] as String));
         }
       } on BackendError catch (error) {
+        if (error.code == 'EVENT_ERASED' ||
+            (message.imageCount > 0 &&
+                error.code == 'NATIVE_IMAGE_NOT_FOUND') ||
+            (message.momentTarget != null &&
+                error.code == 'MOMENT_NOT_FOUND')) {
+          await repository.removeQueued(bot.id, message.requestId);
+          continue;
+        }
         if (!error.rejected) rethrow;
         await repository.rejected(bot.id, message.requestId, error.code);
       }
@@ -413,7 +476,7 @@ class BotSession {
     if (!deviceVerified) await backend.refresh();
     _guard(generation);
     var outboxVersion = _outboxVersion;
-    await _drainOutbox(generation);
+    await _drainOutbox(generation, checkRejectedComments: full || !_connected);
     _guard(generation);
     final seen = <String>{};
     int? before;

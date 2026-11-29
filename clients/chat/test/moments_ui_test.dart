@@ -26,7 +26,32 @@ class EmptyRepository implements ChatRepository {
     TurnWindow? previous,
   }) async => TurnWindow.empty(botId);
   @override
-  Future<List<PendingMessage>> queue(String botId) async => [];
+  Future<List<QueuedMessage>> queue(String botId) async => [
+    for (final packet in packets.values) packet.summary,
+  ];
+  final packets = <String, PendingMessage>{};
+  @override
+  Future<PendingMessage?> queuedPacket(String botId, String requestId) async =>
+      packets[requestId];
+  @override
+  Future<void> enqueue(
+    String botId,
+    PendingMessage message, {
+    String? replaceRejected,
+  }) async {
+    packets.remove(replaceRejected);
+    packets[message.requestId] = message;
+  }
+
+  @override
+  Future<void> removeQueued(String botId, String requestId) async {
+    packets.remove(requestId);
+  }
+
+  @override
+  Future<void> reconcile(String botId, Set<String> present) async {}
+  @override
+  Future<void> merge(String botId, List<Map<String, dynamic>> items) async {}
   @override
   Future<Object?> meta(String botId, String name) async => null;
   @override
@@ -45,6 +70,16 @@ class RecordingBackend extends DemoBackend {
   Future<Uint8List> momentImage(String momentId, int slot) {
     pictures.add('$momentId/$slot');
     return super.momentImage(momentId, slot);
+  }
+}
+
+class RecordingSends extends DemoBackend {
+  RecordingSends(super.bot);
+  final submitted = <PendingMessage>[];
+  @override
+  Future<String> submit(PendingMessage message) {
+    submitted.add(message);
+    return super.submit(message);
   }
 }
 
@@ -124,6 +159,68 @@ void main() {
           home: Scaffold(body: child),
         ),
       );
+
+  for (final comment in [false, true]) {
+    testWidgets(
+      'double tap and page reopen after lost acknowledgement reuse the same ${comment ? "comment" : "post"}',
+      (tester) async {
+        final backend = RecordingSends(bot);
+        final (container, _) = setUp(backend);
+        await container.read(registryProvider).session(bot).login('owner');
+        final id = backend.feed.single.id;
+        final thread = find.byKey(ValueKey('moment_comments_$id'));
+        Future<void> open() async {
+          await tester.pumpWidget(host(container, MomentsPanel(bot: bot)));
+          await tester.pumpAndSettle();
+          if (comment) {
+            await tester.ensureVisible(thread);
+            await tester.tap(thread);
+            await tester.pumpAndSettle();
+          }
+        }
+
+        await open();
+        final field = find.byKey(
+          ValueKey(comment ? 'moment_comment_text_$id' : 'moment_post_text'),
+        );
+        final button = find.byKey(
+          ValueKey(comment ? 'moment_comment_send_$id' : 'moment_post_send'),
+        );
+        await tester.enterText(field, 'one intent');
+        backend.loseNextAcknowledgement = true;
+        // Invoke both callbacks before Flutter can rebuild a disabled button.
+        final tap = comment
+            ? tester.widget<IconButton>(button).onPressed!
+            : tester.widget<FilledButton>(button).onPressed!;
+        tap();
+        tap();
+        await tester.pumpAndSettle();
+        expect(backend.submitted, hasLength(1));
+        await tester.pumpWidget(host(container, const SizedBox()));
+        await tester.pumpAndSettle();
+        await open();
+        final retry = find.text('待确认 · 重新同步');
+        await tester.ensureVisible(retry);
+        await tester.tap(retry);
+        await tester.pumpAndSettle();
+        expect(backend.submitted, hasLength(2));
+        expect(
+          backend.submitted.last.requestId,
+          backend.submitted.first.requestId,
+        );
+        expect(backend.submitted.last.packet, backend.submitted.first.packet);
+        expect(
+          comment
+              ? backend.threads[id]!.length
+              : backend.feed.where((post) => post.mine).length,
+          1,
+        );
+        expect(backend.records, isEmpty);
+        expect(retry, findsNothing);
+        await close(tester, container);
+      },
+    );
+  }
 
   testWidgets('older moments load through the cursor at the end of the feed', (
     tester,
@@ -208,6 +305,7 @@ void main() {
     tester,
   ) async {
     final (container, backend) = setUp();
+    await container.read(registryProvider).session(bot).login('owner');
     await tester.pumpWidget(host(container, MomentsPanel(bot: bot)));
     await tester.pumpAndSettle();
     await tester.enterText(

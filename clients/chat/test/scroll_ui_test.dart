@@ -24,7 +24,7 @@ class EmptyRepository implements ChatRepository {
     TurnWindow? previous,
   }) async => TurnWindow.empty(botId);
   @override
-  Future<List<PendingMessage>> queue(String botId) async => [];
+  Future<List<QueuedMessage>> queue(String botId) async => [];
   @override
   Future<Object?> meta(String botId, String name) async => null;
   @override
