@@ -75,6 +75,8 @@ def test_hide_forget_and_source_erasure(core, tmp_path):
 
 
 def test_owner_forget_goes_through_the_ledger(core, tmp_path):
+    from companion.privacy import epoch
+
     moment_ready(core, tmp_path)
     core.life_topics.consume_due(diary=core.diary)
     moment_id = core.store.one("SELECT moment_id FROM moments")["moment_id"]
@@ -83,6 +85,10 @@ def test_owner_forget_goes_through_the_ledger(core, tmp_path):
     assert core.store.one("SELECT state, text FROM moments") == {"state": "ERASED", "text": ""}
     record = [r for r in core.ledger.read()[1:] if r.get("target_type") == "moment"]
     assert [r["memory_id"] for r in record] == [moment_id]
+    after_forget = epoch(core.store)
+    core.ledger.initialize(core.store)
+    core.ledger.replay(core.store)
+    assert epoch(core.store) == after_forget
 
 
 def test_life_scope_rejects_an_automatic_moment_without_its_destination(core):

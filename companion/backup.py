@@ -126,7 +126,7 @@ def _load_archive(snapshot, environment):
                         str(snapshot)], environment)
 
 
-def _seal_archive(staging, snapshot, sealed, ledger):
+def _seal_archive(staging, snapshot, sealed, ledger, volume_moments):
     service = snapshot.parent / "staging"
     service.mkdir()
     with _client(staging, service) as (stage, environment):
@@ -147,16 +147,27 @@ def _seal_archive(staging, snapshot, sealed, ledger):
                 "SELECT item_id FROM content_items WHERE kind IN ('qq_image','qq_file') "
                 "AND (redacted=1 OR state='ERASED')"
             )
+            # The restored file volume can be newer than the archived image row.
+            erased_moments = {row["moment_id"] for row in store.rows(
+                "SELECT moment_id FROM moments WHERE state='ERASED'")}
+            erased_moments.update(record["memory_id"] for record in ledger.read()[1:]
+                                  if record.get("target_type") == "moment")
+            if store.one(
+                "SELECT 1 FROM unnest(%s::text[]) AS f(id) WHERE NOT EXISTS "
+                "(SELECT 1 FROM moments m WHERE m.moment_id=f.id) LIMIT 1",
+                (sorted(volume_moments - erased_moments),),
+            ):
+                raise CoreError("RESTORE_MOMENT_IMAGE_VOLUME_MISMATCH", 409)
             # Include the extension in the sealed archive. Its creation and all
             # business data then commit together on the destination.
             _run("pg_dump", ["--format=custom", "--no-owner", "--no-privileges",
                              "--file=" + str(sealed)], environment)
-            return [row["item_id"] for row in erased]
+            return [row["item_id"] for row in erased], erased_moments
 
 
 def restore(source, destination, key, ledger_path, *, state_directory):
     """Fence a private staging database, then atomically publish into an offline empty target."""
-    from companion import image_spool
+    from companion import image_spool, moment_images
 
     ledger = ErasureLedger(ledger_path)
     ledger.read()
@@ -175,10 +186,14 @@ def restore(source, destination, key, ledger_path, *, state_directory):
             if not locked:
                 raise CoreError("RESTORE_TARGET_BUSY", 409)
             _require_empty(target)
+            volume_moments = moment_images.stored_moments(root)
             with _staging_database(target, destination) as staging:
-                erased = _seal_archive(staging, snapshot, sealed, ledger)
+                erased, erased_moments = _seal_archive(
+                    staging, snapshot, sealed, ledger, volume_moments)
             _require_empty(target)
             image_spool.discard(None, erased, state_directory=root)
+            for moment_id in erased_moments:
+                moment_images.discard(None, moment_id, 0, state_directory=root)
             _load_archive(sealed, target_environment)
 
 

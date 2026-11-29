@@ -201,11 +201,11 @@ def erase_ids(store, moment_ids):
     from companion import moment_images
 
     moment_images.erase(store, moment_ids)
-    for moment_id in moment_ids:
-        store.execute(
-            "UPDATE moments SET text = '', content_sha256 = '', source_event_ids_json = '[]', "
-            "state = 'ERASED' WHERE moment_id = %s", (moment_id,))
-    if moment_ids:
+    if moment_ids and store.execute(
+        "UPDATE moments SET text='', content_sha256='', source_event_ids_json='[]', "
+        "state='ERASED' WHERE moment_id=ANY(%s::text[]) AND (state<>'ERASED' "
+        "OR text<>'' OR content_sha256<>'' OR source_event_ids_json<>'[]')", (list(moment_ids),)
+    ):
         advance_epoch(store)
 
 
