@@ -25,8 +25,11 @@ def photo(color="blue", size=(8, 6), fmt="PNG"):
     return out.getvalue()
 
 
-def authorize(core, tmp_path):
+def authorize(core, tmp_path, **image_limits):
     scope = options()
+    if image_limits:
+        image = scope["paid_options"]["image_input"]
+        scope["paid_options"]["image_input"] = image.model_copy(update=image_limits)
     for name, value in scope["core_options"].items():
         setattr(core.settings, name, value)
     approved_live(core, tmp_path, **scope["paid_options"])
@@ -44,6 +47,44 @@ def authorize(core, tmp_path):
                                                      core.settings.bot_qq_id]),
                  "protocol_epoch": "native-image-test"})
     activate(core, policy)
+
+
+def test_signed_multi_image_message_through_nginx(client, core, tmp_path):
+    import os
+    import random
+
+    import httpx
+
+    from companion.console_api import COOKIE
+    from tests.console_proxy import console_proxy
+
+    if os.environ.get("COMPANION_TEST_CONSOLE_PROXY") != "1":
+        pytest.skip("Requires the shipped native Nginx proxy")
+    authorize(core, tmp_path, max_images_per_request=2, max_bytes_per_image=1_000_000,
+              max_pixels_per_image=450 * 450)
+    key = Ed25519PrivateKey.generate()
+    headers, authority = enroll(client, key)
+    photos = []
+    for seed in (1, 2):
+        stream = io.BytesIO()
+        pixels = random.Random(seed).randbytes(450 * 450 * 3)
+        Image.frombytes("RGB", (450, 450), pixels).save(stream, "PNG")
+        photos.append(("image/png", stream.getvalue()))
+    assert sum(len(data) for _, data in photos) > 1024 * 1024
+    body = packet(core, key, authority, images=photos)
+    del body["images"]
+
+    async def scenario():
+        async with console_proxy(core, tmp_path) as proxy, httpx.AsyncClient(
+            base_url=proxy.url, verify=proxy.verify, trust_env=False,
+        ) as http:
+            http.cookies.set(COOKIE, client.cookies.get(COOKIE))
+            sent = await http.post("/v1/console/chat/messages",
+                headers={**headers, "Origin": proxy.url}, data={"message": json.dumps(body)},
+                files=[("images", ("photo.png", data, mime)) for mime, data in photos])
+            assert sent.status_code == 202, sent.text
+
+    run(scenario())
 
 
 @pytest.mark.parametrize("multipart", [False, True])

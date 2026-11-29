@@ -259,7 +259,7 @@ class BackendError implements Exception {
   const BackendError(this.code, {this.status});
   final String code;
   final int? status;
-  bool get rejected => {400, 403, 409, 410, 422}.contains(status);
+  bool get rejected => {400, 403, 409, 410, 413, 422}.contains(status);
   @override
   String toString() => code;
 }

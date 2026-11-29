@@ -1225,7 +1225,13 @@ class _ChatPaneState extends ConsumerState<ChatPane> {
                         ),
                         _Meta(
                           failed
-                              ? '提交被拒绝 · ${message.error}'
+                              ? switch (message.error) {
+                                  'HTTP_413' ||
+                                  'BODY_TOO_LARGE' ||
+                                  'NATIVE_IMAGE_TOO_LARGE' =>
+                                    '图片超过服务器限制，请清理已拒消息后缩小图片再发送',
+                                  _ => '提交被拒绝 · ${message.error}',
+                                }
                               : message.admitted
                               ? 'Core 已接受'
                               : '本机待发送',
